@@ -456,6 +456,14 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME || secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      # metadata-action defaults org.opencontainers.image.revision to github.sha, which on a
+      # workflow_dispatch is the branch head, not the release tag being built. Resolve it from the
+      # checkout so the published label names the commit the image was actually built from.
+      - name: Resolve revision label from the checked-out tag
+        id: revision
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       # Tags are set explicitly: docker/metadata-action's ref/semver rules all evaluate to nothing
       # for a `sync-*` tag, which fails the push with "tag is needed when pushing to registry".
       - name: Extract metadata (tags, labels) for Docker
@@ -463,6 +471,9 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.IMAGE_NAME }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.revision.outputs.sha }}
+            org.opencontainers.image.version=${{ needs.sync-and-release.outputs.tag }}
           tags: |
             type=raw,value=${{ needs.sync-and-release.outputs.tag }}
             type=raw,value=latest
