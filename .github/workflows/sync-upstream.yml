@@ -13,6 +13,10 @@ on:
         description: 'Branch to sync (default: master). Use a throwaway branch for validation runs.'
         type: string
         default: master
+      publish_image:
+        description: 'Also (re)publish the Docker image for the release tag (use to rebuild after a failed/skipped Docker push)'
+        type: boolean
+        default: false
 
 # Serialize sync runs; two concurrent runs would race on the branch and the release tag.
 concurrency:
@@ -28,6 +32,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
+      image_needed: ${{ steps.detect.outputs.image_needed }}
     env:
       # Authoritative branch by default; a validation run may point at a throwaway branch.
       SYNC_BRANCH: ${{ inputs.sync_branch || 'master' }}
@@ -66,6 +73,7 @@ jobs:
         id: detect
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          PUBLISH_IMAGE: ${{ inputs.publish_image || 'false' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -109,6 +117,18 @@ jobs:
             publish_only=false
           fi
 
+          # The Docker image cannot be published by the release event: a release created by a
+          # workflow run authenticates as github-actions[bot], and GitHub suppresses the events it
+          # creates, so `on: release: published` in docker-release.yml never fires for sync tags.
+          # Build the image here instead whenever this run creates the release, or on demand.
+          if [ "${DRY_RUN}" = "true" ]; then
+            image_needed=false
+          elif [ "${release_exists}" = "false" ] || [ "${PUBLISH_IMAGE}" = "true" ]; then
+            image_needed=true
+          else
+            image_needed=false
+          fi
+
           {
             echo "upstream_sha=${upstream_sha}"
             echo "branch_sha=${branch_sha}"
@@ -119,6 +139,7 @@ jobs:
             echo "release_exists=${release_exists}"
             echo "build_needed=${build_needed}"
             echo "publish_only=${publish_only}"
+            echo "image_needed=${image_needed}"
             echo "tag=${tag}"
           } >> "$GITHUB_OUTPUT"
 
@@ -401,3 +422,70 @@ jobs:
             - Released commit: ${{ steps.target.outputs.target_sha }}
         env:
           GITHUB_TOKEN: ${{ secrets.PAT_TOKEN }}
+
+  # FOLDED INTO THIS WORKFLOW ON PURPOSE. A release created by a workflow run is authored by
+  # github-actions[bot], and GitHub does not start workflow runs for events that token creates, so
+  # docker-release.yml's `on: release: published` never fires for `sync-*` tags. Building here makes
+  # the image publish independent of that event.
+  publish-image:
+    needs: sync-and-release
+    if: needs.sync-and-release.outputs.image_needed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PLATFORMS: linux/amd64,linux/arm/v7,linux/arm64
+      IMAGE_NAME: cpxazn/medusaanime
+    steps:
+      - name: Check out the released tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync-and-release.outputs.tag }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ${{ env.PLATFORMS }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME || secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # Tags are set explicitly: docker/metadata-action's ref/semver rules all evaluate to nothing
+      # for a `sync-*` tag, which fails the push with "tag is needed when pushing to registry".
+      - name: Extract metadata (tags, labels) for Docker
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ needs.sync-and-release.outputs.tag }}
+            type=raw,value=latest
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Summarise published image
+        shell: bash
+        run: |
+          {
+            echo "### Docker image published"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Image | \`${{ env.IMAGE_NAME }}\` |"
+            echo "| Tag | \`${{ needs.sync-and-release.outputs.tag }}\` + \`latest\` |"
+            echo "| Platforms | \`${{ env.PLATFORMS }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
