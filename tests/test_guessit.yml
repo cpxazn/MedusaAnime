@@ -1255,6 +1255,22 @@
   release_group: Group
   type: episode
 
+# AnimeWithSeasonAbsoluteEpisodeNumbers (dedicated Season 02 folder keeps season=2)
+? - /Show Name (2022)/Season 02/[Group] Show Name S2 - 01 [1080p].mkv
+  - /Show Name (2022)/Season 02/[Group] Show Name Season 2 - 01 [1080p].mkv
+: options: {show_type: anime}
+  title: Show Name
+  alias: Show Name 2022
+  year: 2022
+  season: 2
+  absolute_episode: 1
+  episode: 1
+  screen_size: 1080p
+  release_group: Group
+  container: mkv
+  mimetype: video/matroska
+  type: episode
+
 # AnimeWithSeasonAbsoluteEpisodeNumbers (season 3+ is a genuine season, kept; trailing number becomes episode)
 ? - "[Group].Show.Name.S4.-.19.[1080p]"
   - /Show.Name.S4/[Group].Show.Name.S4.-.19.[1080p]

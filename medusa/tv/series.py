@@ -1437,6 +1437,26 @@ class Series(TV):
             or season_all_banner_result
         )
 
+    def _has_other_local_file(self, existing_location, filepath):
+        """Return True when existing_location is a different live file inside this show's directory."""
+        if not existing_location:
+            return False
+
+        normalized_existing = os.path.normcase(os.path.abspath(existing_location))
+        normalized_new = os.path.normcase(os.path.abspath(filepath))
+        if normalized_existing == normalized_new:
+            return False
+
+        if self.location:
+            normalized_root = os.path.normcase(os.path.abspath(self.location))
+            try:
+                if os.path.commonpath([normalized_existing, normalized_root]) != normalized_root:
+                    return False
+            except ValueError:
+                return False
+
+        return os.path.isfile(existing_location)
+
     def make_ep_from_file(self, filepath):
         """Make a TVEpisode object from a media file.
 
@@ -1496,6 +1516,18 @@ class Series(TV):
                     continue
 
             else:
+                if self._has_other_local_file(cur_ep.location, filepath):
+                    log.warning(
+                        '{indexerid}: Skipping {filepath} for {ep_num} because {existing} already exists',
+                        {
+                            'indexerid': self.series_id,
+                            'filepath': filepath,
+                            'ep_num': episode_num(season, current_ep),
+                            'existing': cur_ep.location,
+                        },
+                    )
+                    continue
+
                 cur_ep.update_status_quality(filepath)
 
                 with cur_ep.lock:
