@@ -4,6 +4,7 @@
 from __future__ import unicode_literals
 
 import logging
+import re
 import time
 from collections import OrderedDict
 
@@ -30,6 +31,11 @@ from six import iteritems
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
+
+_EXPLICIT_SEASON_EPISODE_RE = re.compile(
+    r'(?:s\d+[\W_]*e\d+|\d+x\d+|season[\W_]*\d+[\W_]*(?:ep(?:isode)?[\W_]*)?\d+)',
+    re.IGNORECASE,
+)
 
 
 class NameParser(object):
@@ -164,6 +170,14 @@ class NameParser(object):
         return new_episode_numbers, new_season_numbers
 
     @staticmethod
+    def _has_explicit_season_episode(name):
+        """Return True when the basename itself encodes an explicit season+episode tag."""
+        if not name:
+            return False
+        basename = re.split(r'[\\/]', name)[-1]
+        return bool(_EXPLICIT_SEASON_EPISODE_RE.search(basename))
+
+    @staticmethod
     def _parse_anime(result):
         """Resolve each release number to its indexer episode, season and absolute number."""
         series = result.series
@@ -202,6 +216,19 @@ class NameParser(object):
                 season, episode = scene_numbering.get_numbering(series, number, scene_season, check_custom=False)
                 if episode is None:
                     season, episode = scene_season, number
+                if (
+                    absolute is None
+                    and scene_season is not None
+                    and scene_season > 1
+                    and season == scene_season
+                    and episode == number
+                    and not NameParser._has_explicit_season_episode(result.original_name)
+                ):
+                    abs_season, abs_matches = helpers.get_all_episodes_from_absolute_number(series, [number])
+                    if abs_matches and abs_season == scene_season:
+                        season = abs_season
+                        episode = abs_matches[0]
+                        absolute = number
 
             if episode is not None:
                 episodes.append(episode)

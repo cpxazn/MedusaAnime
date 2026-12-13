@@ -131,3 +131,68 @@ def test_make_ep_from_file_updates_same_filepath(make_ep_env):
     assert root_ep is ep
     assert ep.location == str(s1_file)
     assert len(make_ep_env.commits) == 1
+
+
+def test_make_ep_from_file_skips_ghost_row_when_file_owned_by_other_episode(make_ep_env, monkeypatch):
+    """Do not create a ghost episode row when filepath is already owned by another episode."""
+    s2_dir = make_ep_env.show_dir / 'Season 02'
+    s2_dir.mkdir()
+    ep_file = s2_dir / '[SubsPlease] AnimeShow - 13 (720p).mkv'
+    ep_file.write_bytes(b's2e01')
+
+    s2e01 = make_ep_env.attach_episode(2, 1, ep_file, status=DOWNLOADED)
+    make_ep_env.bind_parse(season=2, episodes=[13])
+
+    created = []
+    orig_get_episode = make_ep_env.show.get_episode
+
+    def spy_get_episode(season=None, episode=None, filepath=None, **kwargs):
+        if filepath is not None:
+            created.append((season, episode, filepath))
+        return orig_get_episode(season, episode, filepath=filepath, **kwargs)
+
+    monkeypatch.setattr(make_ep_env.show, 'get_episode', spy_get_episode)
+
+    root_ep = make_ep_env.show.make_ep_from_file(str(ep_file))
+
+    assert root_ep is None
+    assert created == []
+    assert s2e01.location == str(ep_file)
+    assert make_ep_env.commits == []
+
+
+def test_make_ep_from_file_skips_empty_target_when_file_owned_by_other_episode(make_ep_env):
+    """Do not duplicate an already-mapped file onto a different empty episode row (e.g. Solo Leveling S02E13)."""
+    s2_dir = make_ep_env.show_dir / 'Season 02'
+    s2_dir.mkdir()
+    ep_file = s2_dir / '[SubsPlease] Solo Leveling - 13 (1080p).mkv'
+    ep_file.write_bytes(b's2e01')
+
+    s2e01 = make_ep_env.attach_episode(2, 1, ep_file, status=DOWNLOADED)
+    s2e13 = make_ep_env.attach_episode(2, 13, '', status=DOWNLOADED)
+    s2e13.location = ''
+    make_ep_env.bind_parse(season=2, episodes=[13])
+
+    root_ep = make_ep_env.show.make_ep_from_file(str(ep_file))
+
+    assert root_ep is None
+    assert s2e01.location == str(ep_file)
+    assert s2e13.location == ''
+    assert make_ep_env.commits == []
+
+
+def test_make_ep_from_file_allows_multi_episode_rescan(make_ep_env):
+    """Re-scanning a multi-episode file already mapped to both episodes still succeeds."""
+    ep_file = make_ep_env.show_dir / '[Group] AnimeShow - S01E01E02 (720p).mkv'
+    ep_file.write_bytes(b'multi')
+
+    ep1 = make_ep_env.attach_episode(1, 1, ep_file, status=DOWNLOADED)
+    ep2 = make_ep_env.attach_episode(1, 2, ep_file, status=DOWNLOADED)
+    make_ep_env.bind_parse(season=1, episodes=[1, 2])
+
+    root_ep = make_ep_env.show.make_ep_from_file(str(ep_file))
+
+    assert root_ep is ep1
+    assert ep1.location == str(ep_file)
+    assert ep2.location == str(ep_file)
+    assert len(make_ep_env.commits) == 1
