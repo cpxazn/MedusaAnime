@@ -788,10 +788,25 @@ class AnimeWithSeasonAbsoluteEpisodeNumbers(Rule):
                 to_remove = []
                 to_append = []
 
-                if season.value > 2:
-                    # Season 3+ markers (e.g. "S4") are genuine season
-                    # indicators, not part of the show name. Convert the
-                    # absolute candidate to episode + absolute_episode numbers.
+                has_dedicated_season_dir = any(
+                    other_part is not filepart
+                    and matches.range(
+                        other_part.start,
+                        other_part.end,
+                        predicate=lambda match: (
+                            match.name == 'season'
+                            and match.value == season.value
+                            and (match.parent or match).span == other_part.span
+                        ),
+                    )
+                    for other_part in fileparts
+                )
+
+                if season.value > 2 or has_dedicated_season_dir:
+                    # Season 3+ markers (e.g. "S4") or files inside a dedicated
+                    # Season NN directory are genuine season indicators, not part
+                    # of the show name. Convert the absolute candidate to
+                    # episode + absolute_episode numbers.
                     new_episode = copy.copy(absolute_candidate)
                     new_episode.name = 'episode'
                     new_episode.value = int(absolute_candidate.value)
@@ -800,6 +815,17 @@ class AnimeWithSeasonAbsoluteEpisodeNumbers(Rule):
                     absolute_episode.name = 'absolute_episode'
 
                     to_remove.append(absolute_candidate)
+                    to_remove.extend(
+                        matches.range(
+                            filepart.start,
+                            filepart.end,
+                            predicate=lambda match: (
+                                match.name == 'episode'
+                                and match is not absolute_candidate
+                                and match.value == absolute_episode.value
+                            ),
+                        )
+                    )
                     to_append.append(new_episode)
                     to_append.append(absolute_episode)
                     return to_remove, to_append
@@ -810,6 +836,7 @@ class AnimeWithSeasonAbsoluteEpisodeNumbers(Rule):
                 # adjust title to append the series name.
                 # Only the season.parent contains the S prefix in its value
                 new_title = copy.copy(title)
+                new_title.tags = list(title.tags)
                 new_title.value = ' '.join([title.value, season.parent.value])
                 new_title.end = season.end
 

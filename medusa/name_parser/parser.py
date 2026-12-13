@@ -181,8 +181,9 @@ class NameParser(object):
         absolute_release = bool(result.ab_episode_numbers)
         used_override = False
         for number in release_numbers:
-            # For absolute releases, a scene alias can identify a season within the parent show.
-            lookup_season = season_exception if absolute_release else scene_season
+            # Preserve an explicit season (e.g. Season NN folder or S3+ marker) when no
+            # scene alias overrides it.
+            lookup_season = season_exception if season_exception is not None else scene_season
             target = scene_numbering.get_custom_numbering(series, number, lookup_season)
             if target is not None:
                 used_override = True

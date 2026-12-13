@@ -246,3 +246,60 @@ def test_anime_parsing(p, create_tvshow, monkeypatch_function_return):
     expected = p['expected']
 
     assert expected == actual
+
+
+def test_parse_anime_preserves_scene_season_for_absolute_release(create_tvshow, monkeypatch):
+    """Preserve explicit scene_season when resolving anime absolute releases."""
+    parser = NameParser()
+    series = create_tvshow(name='AnimeShow')
+    series.scene = False
+
+    custom_calls = []
+    abs_calls = []
+
+    monkeypatch.setattr(
+        'medusa.scene_numbering.get_custom_numbering',
+        lambda s, ep, season: custom_calls.append((ep, season)) or None,
+    )
+    monkeypatch.setattr(
+        'medusa.scene_numbering.get_abs_number',
+        lambda s, ep, season: abs_calls.append((ep, season)) or (13 if (season, ep) == (2, 1) else None),
+    )
+    monkeypatch.setattr(
+        'medusa.helpers.get_all_episodes_from_absolute_number',
+        lambda s, abs_list: (2, [1]) if abs_list == [13] else (1, abs_list),
+    )
+
+    name = '/media/AnimeShow (2022)/Season 02/[SubsPlease] AnimeShow S2 - 01 (720p).mkv'
+    guess = guessit.guessit(name, dict(show_type='anime'))
+    result = parser.to_parse_result(name, guess)
+    result.series = series
+
+    actual = parser._parse_anime(result)
+
+    assert actual == ([1], [2], [13])
+    assert custom_calls == [(1, 2)]
+    assert abs_calls == [(1, 2)]
+
+
+def test_parse_anime_continuous_absolute_in_season_folder_falls_back(create_tvshow, monkeypatch):
+    """Continuous absolute numbers in a Season NN folder fall back to the raw absolute number."""
+    parser = NameParser()
+    series = create_tvshow(name='My Hero Academia')
+    series.scene = False
+
+    monkeypatch.setattr('medusa.scene_numbering.get_custom_numbering', lambda s, ep, season: None)
+    monkeypatch.setattr('medusa.scene_numbering.get_abs_number', lambda s, ep, season: None)
+    monkeypatch.setattr(
+        'medusa.helpers.get_all_episodes_from_absolute_number',
+        lambda s, abs_list: (8, [1]) if abs_list == [160] else (None, []),
+    )
+
+    name = '/media/Boku no Hero Academia (2016)/Season 08/[SubsPlease] Boku no Hero Academia - 160 (1080p).mkv'
+    guess = guessit.guessit(name, dict(show_type='anime'))
+    result = parser.to_parse_result(name, guess)
+    result.series = series
+
+    actual = parser._parse_anime(result)
+
+    assert actual == ([1], [8], [160])
