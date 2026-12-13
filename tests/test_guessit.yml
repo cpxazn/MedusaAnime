@@ -1255,6 +1255,19 @@
   release_group: Group
   type: episode
 
+# AnimeWithSeasonAbsoluteEpisodeNumbers (season 3+ is a genuine season, kept; trailing number becomes episode)
+? - "[Group].Show.Name.S4.-.19.[1080p]"
+  - /Show.Name.S4/[Group].Show.Name.S4.-.19.[1080p]
+  - /Show Name S4/[Group].Show.Name.S4.-.19.[1080p]
+: options: {show_type: anime}
+  title: Show Name
+  season: 4
+  absolute_episode: 19
+  episode: 19
+  screen_size: 1080p
+  release_group: Group
+  type: episode
+
 # AnimeWithSeasonAbsoluteEpisodeNumbers (negative scenario)
 ? "[Group].Show.Name.G2.-.19.[1080p]"
 : options: {show_type: anime}
