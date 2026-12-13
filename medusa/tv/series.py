@@ -1462,6 +1462,36 @@ class Series(TV):
 
         return os.path.isfile(existing_location)
 
+    def _find_other_episode_for_file(self, filepath, target_episodes):
+        """Return an existing (season, episode) owning filepath outside target_episodes, or None."""
+        normalized_new = os.path.normcase(os.path.abspath(filepath))
+
+        for ep_season, season_eps in viewitems(self.episodes):
+            for ep_num, ep_obj in viewitems(season_eps):
+                if (ep_season, ep_num) in target_episodes:
+                    continue
+                if not ep_obj or not ep_obj.location:
+                    continue
+                if os.path.normcase(os.path.abspath(ep_obj.location)) == normalized_new:
+                    return ep_season, ep_num
+
+        main_db_con = db.DBConnection()
+        rows = main_db_con.select(
+            'SELECT season, episode, location '
+            'FROM tv_episodes '
+            "WHERE indexer = ? AND showid = ? AND location != ''",
+            [self.indexer, self.series_id],
+        )
+        if isinstance(rows, (list, tuple)):
+            for row in rows:
+                ep_key = (int(row['season']), int(row['episode']))
+                if ep_key in target_episodes or not row['location']:
+                    continue
+                if os.path.normcase(os.path.abspath(row['location'])) == normalized_new:
+                    return ep_key
+
+        return None
+
     def make_ep_from_file(self, filepath):
         """Make a TVEpisode object from a media file.
 
@@ -1496,6 +1526,20 @@ class Series(TV):
 
         # for now lets assume that any episode in the show directory belongs to that show
         season = parse_result.season_number if parse_result.season_number is not None else 1
+        target_episodes = {(season, current_ep) for current_ep in episodes}
+        existing_owner = self._find_other_episode_for_file(filepath, target_episodes)
+        if existing_owner is not None:
+            log.warning(
+                '{indexerid}: Skipping {filepath} for {ep_num} because it is already mapped to {existing_ep}',
+                {
+                    'indexerid': self.series_id,
+                    'filepath': filepath,
+                    'ep_num': episode_num(season, episodes[0]),
+                    'existing_ep': episode_num(*existing_owner),
+                },
+            )
+            return None
+
         root_ep = None
 
         sql_l = []

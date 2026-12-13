@@ -303,3 +303,73 @@ def test_parse_anime_continuous_absolute_in_season_folder_falls_back(create_tvsh
     actual = parser._parse_anime(result)
 
     assert actual == ([1], [8], [160])
+
+
+def test_parse_anime_two_digit_continuous_absolute_in_season_folder(create_tvshow, monkeypatch):
+    """Two-digit continuous absolute numbers in Season 02+ resolve via absolute lookup when SxxEyy is missing."""
+    parser = NameParser()
+    series = create_tvshow(name='Kaiju No. 8')
+    series.scene = False
+
+    monkeypatch.setattr('medusa.scene_numbering.get_custom_numbering', lambda s, ep, season: None)
+    monkeypatch.setattr('medusa.scene_numbering.get_abs_number', lambda s, ep, season: None)
+    monkeypatch.setattr('medusa.scene_numbering.get_numbering', lambda s, ep, season, check_custom=True: (season, ep))
+    monkeypatch.setattr(
+        'medusa.helpers.get_all_episodes_from_absolute_number',
+        lambda s, abs_list: (2, [1]) if abs_list == [13] else (None, []),
+    )
+
+    name = '/media/Kaijuu 8-gou (2024)/Season 02/[SubsPlease] Kaijuu 8-gou - 13 (720p) [FF3750BB].mkv'
+    guess = guessit.guessit(name, dict(show_type='anime'))
+    result = parser.to_parse_result(name, guess)
+    result.series = series
+
+    assert result.ab_episode_numbers == []
+    assert parser._parse_anime(result) == ([1], [2], [13])
+
+
+def test_parse_anime_preserves_valid_seasonal_episode_in_season_folder(create_tvshow, monkeypatch):
+    """Do not reinterpret a valid seasonal episode (e.g. S02E13 exists on indexer) as absolute."""
+    parser = NameParser()
+    series = create_tvshow(name='Uzaki-chan Wants to Hang Out!')
+    series.scene = False
+
+    monkeypatch.setattr('medusa.scene_numbering.get_custom_numbering', lambda s, ep, season: None)
+    monkeypatch.setattr(
+        'medusa.scene_numbering.get_abs_number',
+        lambda s, ep, season: 25 if (season, ep) == (2, 13) else None,
+    )
+    monkeypatch.setattr('medusa.scene_numbering.get_numbering', lambda s, ep, season, check_custom=True: (season, ep))
+    monkeypatch.setattr(
+        'medusa.helpers.get_all_episodes_from_absolute_number',
+        lambda s, abs_list: (2, [1]) if abs_list == [13] else (None, []),
+    )
+
+    name = '/media/Uzaki-chan/Season 02/[Anime Time] Uzaki-chan Wants to Hang Out! Double - 13.mkv'
+    guess = guessit.guessit(name, dict(show_type='anime'))
+    result = parser.to_parse_result(name, guess)
+    result.series = series
+
+    assert parser._parse_anime(result) == ([13], [2], [25])
+
+
+def test_parse_anime_explicit_sxxeyy_tag_not_remapped_to_absolute(create_tvshow, monkeypatch):
+    """Explicit S02E13 in the basename is never reinterpreted as an absolute number."""
+    parser = NameParser()
+    series = create_tvshow(name='Kaiju No. 8')
+    series.scene = False
+
+    monkeypatch.setattr('medusa.scene_numbering.get_custom_numbering', lambda s, ep, season: None)
+    monkeypatch.setattr('medusa.scene_numbering.get_abs_number', lambda s, ep, season: None)
+    monkeypatch.setattr('medusa.scene_numbering.get_numbering', lambda s, ep, season, check_custom=True: (season, ep))
+    monkeypatch.setattr(
+        'medusa.helpers.get_all_episodes_from_absolute_number',
+        lambda s, abs_list: (2, [1]) if abs_list == [13] else (None, []),
+    )
+
+    name = '/media/Kaijuu 8-gou (2024)/Season 02/[Group] Kaijuu 8-gou - S02E13 (720p).mkv'
+    guess = guessit.guessit(name, dict(show_type='anime'))
+    result = parser.to_parse_result(name, guess)
+    result.series = series
+
+    assert parser._parse_anime(result) == ([13], [2], [])
