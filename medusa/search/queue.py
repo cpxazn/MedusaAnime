@@ -111,9 +111,16 @@ class SearchQueue(generic_queue.GenericQueue):
 
     def add_item(self, item):
         """Add item to queue."""
-        if isinstance(item, (DailySearchQueueItem, ProperSearchQueueItem)):
-            # daily searches and proper searches
-            generic_queue.GenericQueue.add_item(self, item)
+        if isinstance(item, DailySearchQueueItem):
+            if not self.is_dailysearch_in_progress():
+                generic_queue.GenericQueue.add_item(self, item)
+            else:
+                log.debug('Daily search already in the queue or in progress, skipping')
+        elif isinstance(item, ProperSearchQueueItem):
+            if not self.is_proper_search_in_progress():
+                generic_queue.GenericQueue.add_item(self, item)
+            else:
+                log.debug('Proper search already in the queue or in progress, skipping')
         elif isinstance(item, (BacklogQueueItem, FailedQueueItem,
                                SnatchQueueItem, ManualSearchQueueItem)) \
                 and not self.is_in_queue(item.show, item.segment):
