@@ -580,6 +580,9 @@ class ConfigHandler(BaseRequestHandler):
 
             return self._ok(data=config_data)
 
+        if identifier == 'system' and path_param == 'schedulers':
+            return self._ok(data=generate_schedulers())
+
         config_data = DataGenerator.get_data(identifier)
 
         if path_param:
