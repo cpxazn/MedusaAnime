@@ -439,7 +439,8 @@ def test_quality_from_name(p):
         'expected': True
     },
 ])
-def test_is_higher_quality(p):
+def test_is_higher_quality(p, monkeypatch):
+    monkeypatch.setattr('medusa.app.FREEZE_DOWNLOADED', False)
     # Given
     expected = p.pop('expected')
     kwargs = p

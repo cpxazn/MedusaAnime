@@ -6,11 +6,11 @@ import json
 import os
 from unittest.mock import MagicMock, patch
 
-import pytest
-
 from medusa import app
 from medusa.clients.anime import AnimeSeries
 from medusa.server.api.v2.anime import AnimeHandler
+
+import pytest
 
 
 def _make_anime(**kwargs):
@@ -170,7 +170,7 @@ async def test_seasonal_filters_before_pagination(http_client, create_url):
     mock_client.get_seasonal.return_value = animes
 
     with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
-        with patch('medusa.server.api.v2.anime.match_anime_to_show', return_value=None):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', return_value=None):
             url = create_url(
                 '/anime/seasonal', year=2026, season='SPRING', source='livechart',
                 animeType='tv', minNumListUsers=3000, excludeGenres='kids', limit=1,
@@ -203,7 +203,7 @@ async def test_seasonal_fields_projection_and_matched_filter(http_client, create
         return mock_show if anime.anime_id == 1 else None
 
     with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
-        with patch('medusa.server.api.v2.anime.match_anime_to_show', side_effect=match):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', side_effect=match):
             url = create_url(
                 '/anime/seasonal', year=2026, season='SPRING', source='livechart',
                 matched='false', fields='animeId,titleEnglish,matched', limit=25,
@@ -232,7 +232,7 @@ async def test_seasonal_first_season_only_filter(http_client, create_url):
     mock_client.get_seasonal.return_value = animes
 
     with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
-        with patch('medusa.server.api.v2.anime.match_anime_to_show', return_value=None):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', return_value=None):
             url = create_url('/anime/seasonal', year=2026, firstSeasonOnly='true')
             response = await http_client.fetch(url, raise_error=False)
 

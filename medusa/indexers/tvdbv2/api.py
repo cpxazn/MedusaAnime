@@ -160,7 +160,13 @@ class TVDBv2(BaseIndexer):
             )
 
         try:
-            hits = response.json()['results'][0]['hits']
+            payload = response.json()
+            page = payload['results'][0]
+            hits = page['hits']
+            if (any(key in obj for obj in (payload, page) for key in ('error', 'errors')) or
+                    len(payload['results']) != 1 or
+                    (not hits and page.get('nbHits', 0) != 0)):
+                raise IndexerUnavailable('TVDB web show search returned contradictory results')
         except (IndexError, KeyError, TypeError, ValueError):
             raise IndexerUnavailable('TVDB web show search returned an invalid response')
         if not isinstance(hits, list):
@@ -173,14 +179,25 @@ class TVDBv2(BaseIndexer):
         language = Language.fromalpha2(request_language).alpha3
         mapped_results = []
         for result in results:
+            if not isinstance(result, dict):
+                continue
             tvdb_id = result.get('id')
+            # Malformed metadata invalidates this hit, not its neighbors.
+            if any(result.get(field) is not None and not isinstance(result[field], dict)
+                   for field in ('translations', 'overviews')):
+                continue
+            if result.get('aliases') is not None and not isinstance(result['aliases'], (dict, list) + string_types):
+                continue
             translations = result.get('translations') or {}
             series_name = translations.get(language) or translations.get(request_language) or result.get('name')
-            if not tvdb_id or not series_name:
+            if (not isinstance(series_name, string_types) or not series_name.strip() or
+                    not text_type(tvdb_id).isascii() or not text_type(tvdb_id).isdigit()):
                 continue
 
             try:
                 tvdb_id = int(tvdb_id)
+                if tvdb_id <= 0:
+                    continue
             except (TypeError, ValueError):
                 continue
 
@@ -191,6 +208,8 @@ class TVDBv2(BaseIndexer):
 
             first_aired = result.get('first_air_date') or result.get('year')
             if first_aired:
+                if isinstance(first_aired, bool) or not isinstance(first_aired, string_types + (int,)):
+                    continue
                 mapped_result['firstaired'] = text_type(first_aired).split('T', 1)[0]
 
             aliases = result.get('aliases')
@@ -200,11 +219,12 @@ class TVDBv2(BaseIndexer):
                 mapped_result['aliases'] = '|'.join(text_type(alias) for alias in aliases if alias)
 
             network = result.get('network') or result.get('latest_network')
-            if network:
-                mapped_result['network'] = network
-
             overviews = result.get('overviews') or {}
             overview = overviews.get(language) or overviews.get(request_language) or result.get('overview')
+            if any(value is not None and not isinstance(value, string_types) for value in (network, overview)):
+                continue
+            if network:
+                mapped_result['network'] = network
             if overview:
                 mapped_result['overview'] = overview
 
@@ -222,6 +242,8 @@ class TVDBv2(BaseIndexer):
 
             mapped_results.append(mapped_result)
 
+        if results and not mapped_results:
+            raise IndexerUnavailable('TVDB web show search returned no usable hits')
         return mapped_results
 
     def _show_search(self, show, request_language='en'):

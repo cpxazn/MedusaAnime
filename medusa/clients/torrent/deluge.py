@@ -5,6 +5,7 @@ from __future__ import unicode_literals
 
 import json
 import logging
+import math
 from base64 import b64encode
 
 from medusa import app
@@ -124,146 +125,81 @@ class DelugeAPI(GenericClient):
 
         self._get_auth()
 
+    def _read_rpc(self, method, params, request_id):
+        """Validate the response belonging to this request, not shared self.response."""
+        if not self.url:
+            raise DownloadClientConnectionException('Missing Deluge URL')
+        try:
+            response = self.session.post(
+                self.url, data=json.dumps({'method': method, 'params': params, 'id': request_id}),
+                verify=app.TORRENT_VERIFY_CERT, timeout=60)
+            if response.status_code != 200:
+                raise ValueError('Unexpected HTTP status')
+            body = response.json()
+            if (not isinstance(body, dict) or type(body.get('id')) is not int
+                    or body['id'] != request_id or 'error' not in body or 'result' not in body):
+                raise ValueError('Invalid RPC response')
+            fault = body['error']
+            if fault is not None:
+                if method == 'daemon.get_version' and body['result'] is None and isinstance(fault, dict):
+                    message = str(fault.get('message', '')).lower().strip().rstrip('.')
+                    if fault.get('code') == -32601 or message in (
+                            'unknown method', 'unknown rpc method', 'method not found',
+                            'unknown method: daemon.get_version', 'unknown rpc method: daemon.get_version'):
+                        return None  # Negotiate legacy daemon.info, never infer success.
+                raise ValueError('Deluge RPC error')
+            return body['result']
+        except (RequestException, ValueError, TypeError, AttributeError) as error:
+            raise DownloadClientConnectionException('Deluge RPC failed: ' + method) from error
+
     def _get_auth(self):
-        self.auth = None
-        self.message = None
-        post_data = json.dumps({
-            'method': 'auth.login',
-            'params': [
-                self.password,
-            ],
-            'id': 1,
-        })
-
+        self.auth = self.message = self.version = None
         try:
-            self.response = self.session.post(self.url, data=post_data.encode('utf-8'),
-                                              verify=app.TORRENT_VERIFY_CERT)
-        except RequestException:
-            return None
-
-        login = self.response.json()
-        self.auth = login['result']
-        if not self.auth or login.get('error'):
-            self.auth = False
-            if login['result'] is False and not login.get('error'):
-                self.message = 'Error: Deluge WebUI rejected the password. Check the WebUI password in Medusa.'
-            else:
-                self.message = 'Error: Deluge WebUI authentication failed. Check the Deluge WebUI logs.'
-            log.warning('{message}', {'message': self.message})
-            return False
-
-        post_data = json.dumps({
-            'method': 'web.connected',
-            'params': [],
-            'id': 10,
-        })
-
-        try:
-            self.response = self.session.post(
-                self.url,
-                data=post_data.encode('utf-8'),
-                verify=app.TORRENT_VERIFY_CERT
-            )
-        except RequestException:
-            return None
-
-        connected = self.response.json()['result']
-
-        if not connected:
-            post_data = json.dumps({
-                'method': 'web.get_hosts',
-                'params': [],
-                'id': 11,
-            })
-            try:
-                self.response = self.session.post(
-                    self.url,
-                    data=post_data.encode('utf-8'),
-                    verify=app.TORRENT_VERIFY_CERT
-                )
-            except RequestException:
+            login = self._read_rpc('auth.login', [self.password], 1)
+            if login is not True:
+                if login is False:
+                    self.message = 'Error: Deluge WebUI rejected the password. Check the WebUI password in Medusa.'
+                raise ValueError('Invalid login')
+            connected = self._read_rpc('web.connected', [], 10)
+            if connected is False:
+                hosts = self._read_rpc('web.get_hosts', [], 11)
+                if (not isinstance(hosts, list) or not hosts or not isinstance(hosts[0], list)
+                        or not hosts[0] or not isinstance(hosts[0][0], str) or not hosts[0][0]):
+                    log.error('{name}: WebUI does not contain daemons', {'name': self.name})
+                    return None
+                if self._read_rpc('web.connect', [hosts[0][0]], 11) is False:
+                    return None
+                connected = self._read_rpc('web.connected', [], 10)
+            if connected is not True:
+                log.error('{name}: WebUI could not connect to daemon', {'name': self.name})
                 return None
-
-            hosts = self.response.json()['result']
-            if not hosts:
-                log.error('{name}: WebUI does not contain daemons',
-                          {'name': self.name})
-                return None
-
-            post_data = json.dumps({
-                'method': 'web.connect',
-                'params': [
-                    hosts[0][0],
-                ],
-                'id': 11,
-            })
-
-            try:
-                self.response = self.session.post(
-                    self.url,
-                    data=post_data.encode('utf-8'),
-                    verify=app.TORRENT_VERIFY_CERT
-                )
-            except RequestException:
-                return None
-
-            post_data = json.dumps({
-                'method': 'web.connected',
-                'params': [],
-                'id': 10,
-            })
-
-            try:
-                self.response = self.session.post(
-                    self.url,
-                    data=post_data.encode('utf-8'),
-                    verify=app.TORRENT_VERIFY_CERT
-                )
-            except RequestException:
-                return None
-
-            connected = self.response.json()['result']
-            if not connected:
-                log.error('{name}: WebUI could not connect to daemon',
-                          {'name': self.name})
-                return None
-
-        if self.auth:
             self._get_version()
-
-        return self.auth
+        except DownloadClientConnectionException as error:
+            if isinstance(error.__cause__, RequestException):
+                return None
+        except (ValueError, TypeError):
+            pass
+        else:
+            self.auth = True
+            return True
+        self.auth = False
+        self.message = self.message or 'Error: Deluge WebUI authentication failed. Check the Deluge WebUI logs.'
+        log.warning('{message}', {'message': self.message})
+        return False
 
     def _get_version(self):
-        result = self.session.post(
-            self.url,
-            data=json.dumps({
-                'method': 'daemon.get_version',
-                'params': {},
-                'id': 12
-            }),
-            verify=app.TORRENT_VERIFY_CERT
-        )
-
-        result = result.json()
-        if not result.get('result'):
-            # Version 1.3.15 needs a different rpc method.
-            result = self.session.post(
-                self.url,
-                data=json.dumps({
-                    'method': 'daemon.info',
-                    'params': {},
-                    'id': 12
-                }),
-                verify=app.TORRENT_VERIFY_CERT
-            )
-            result = result.json()
-
-        if result.get('result'):
-            split_version = result['result'].split('.')[0:2]
-            self.version = tuple(int(x) for x in split_version)
-            return self.version
+        version = self._read_rpc('daemon.get_version', {}, 12)
+        if version is None:
+            # Version 1.3.15 uses a different RPC method.
+            version = self._read_rpc('daemon.info', {}, 12)
+        if not isinstance(version, str) or '.' not in version:
+            raise ValueError('Invalid daemon version')
+        self.version = tuple(int(x) for x in version.split('.')[:2])
+        return self.version
 
     def _add_torrent_uri(self, result):
+        if self.auth is not True or not self.version:
+            return False
 
         post_data = json.dumps({
             'method': 'core.add_torrent_magnet',
@@ -283,6 +219,8 @@ class DelugeAPI(GenericClient):
         return data['result']
 
     def _add_torrent_file(self, result):
+        if self.auth is not True or not self.version:
+            return False
 
         post_data = json.dumps({
             'method': 'core.add_torrent_file',
@@ -503,28 +441,34 @@ class DelugeAPI(GenericClient):
         self._request(method='post', data=post_data)
         return not self.response.json()['error']
 
+    @staticmethod
+    def _parse_finite_number(value, field_name, minimum=None, maximum=None):
+        """Parse a finite non-boolean numeric Deluge status field."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError('Invalid {0}'.format(field_name))
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError('Non-finite {0}'.format(field_name))
+        if minimum is not None and number < minimum:
+            raise ValueError('{0} below minimum'.format(field_name))
+        if maximum is not None and number > maximum:
+            raise ValueError('{0} above maximum'.format(field_name))
+        return number
+
     def _torrent_properties(self, info_hash):
-        """Get torrent properties."""
-        post_data = json.dumps({
-            'method': 'core.get_torrent_status',
-            'params': [
-                info_hash,
-                ['name', 'hash', 'progress', 'state', 'ratio', 'stop_ratio',
-                 'is_seed', 'is_finished', 'paused', 'files', 'download_location'],
-            ],
-            'id': 72,
-        })
-
-        log.debug('Checking {client} torrent {hash} status.', {'client': self.name, 'hash': info_hash})
-
-        try:
-            if not self._request(method='post', data=post_data) or self.response.json()['error']:
-                log.warning('Error while fetching torrent {hash} status.', {'hash': info_hash})
-                return
-        except RequestException as error:
-            raise DownloadClientConnectionException(f'Error while fetching torrent info_hash {info_hash}. Error: {error}')
-
-        return self.response.json()['result']
+        """An empty result only means absent after successful daemon setup."""
+        if self.auth is not True or not self.version or not isinstance(info_hash, str) or not info_hash:
+            raise DownloadClientConnectionException('Deluge status unavailable')
+        fields = ['name', 'hash', 'progress', 'state', 'ratio', 'stop_ratio',
+                  'is_seed', 'is_finished', 'paused', 'files', 'download_location']
+        result = self._read_rpc('core.get_torrent_status', [info_hash, fields], 72)
+        if not isinstance(result, dict):
+            raise DownloadClientConnectionException('Invalid Deluge status')
+        if not result:
+            return None
+        if not isinstance(result.get('hash'), str) or result['hash'].lower() != info_hash.lower():
+            raise DownloadClientConnectionException('Mismatched Deluge torrent hash')
+        return result
 
     def torrent_completed(self, info_hash):
         """Check if the torrent has finished downloading."""
@@ -580,35 +524,59 @@ class DelugeAPI(GenericClient):
         if not torrent:
             return False
 
+        try:
+            state = torrent['state']
+            if not isinstance(state, str):
+                raise ValueError('Invalid torrent state')
+            paused = torrent['paused']
+            if not isinstance(paused, bool):
+                raise ValueError('Invalid paused flag')
+            is_finished = torrent['is_finished']
+            if not isinstance(is_finished, bool):
+                raise ValueError('Invalid finished flag')
+            ratio = self._parse_finite_number(torrent['ratio'], 'ratio', minimum=0)
+            stop_ratio = self._parse_finite_number(torrent['stop_ratio'], 'stop_ratio')
+            progress = self._parse_finite_number(
+                torrent['progress'], 'progress', minimum=0, maximum=100)
+            name = torrent['name']
+            if not isinstance(name, str) or not name:
+                raise ValueError('Invalid torrent name')
+            download_location = torrent.get('download_location')
+            if download_location is not None and not isinstance(download_location, str):
+                raise ValueError('Invalid download location')
+        except (KeyError, TypeError, ValueError) as error:
+            raise DownloadClientConnectionException(
+                f'Incomplete data for Deluge torrent {info_hash}. Error: {error}') from error
+
         client_status = ClientStatus()
-        if torrent['state'] == 'Downloading':
+        if state == 'Downloading':
             client_status.add_status_string('Downloading')
 
-        if torrent['paused']:
+        if paused:
             client_status.add_status_string('Paused')
 
         # TODO: Find out which state the torrent get's when it fails.
         # if torrent[1] & 16:
         #     client_status.add_status_string('Failed')
 
-        if torrent['is_finished']:
+        if is_finished:
             client_status.add_status_string('Completed')
 
-        if torrent['ratio'] >= torrent['stop_ratio']:
+        if ratio >= stop_ratio:
             client_status.add_status_string('Seeded')
 
         # Store ratio
-        client_status.ratio = torrent['ratio']
+        client_status.ratio = ratio
 
         # Store progress
-        client_status.progress = int(torrent['progress'])
+        client_status.progress = int(progress)
 
         # Store destination
-        if torrent.get('download_location'):
-            client_status.destination = torrent['download_location']
+        if download_location:
+            client_status.destination = download_location
 
         # Store resource
-        client_status.resource = torrent['name']
+        client_status.resource = name
 
         return client_status
 

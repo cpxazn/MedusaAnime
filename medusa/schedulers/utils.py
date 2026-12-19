@@ -32,6 +32,23 @@ def _is_enabled(key, scheduler):
     return bool(scheduler.enable)
 
 
+QUEUE_KEYS = ('showQueue', 'searchQueue', 'forcedSearchQueue', 'snatchQueue', 'postProcessQueue')
+
+
+def _queue_snapshot(key, scheduler):
+    if key not in QUEUE_KEYS:
+        return None
+    action = getattr(scheduler, 'action', None)
+    snapshot = getattr(action, 'queue_snapshot', None)
+    if not callable(snapshot):
+        return None
+    try:
+        result = snapshot()
+    except Exception:
+        return None
+    return result if isinstance(result, dict) else None
+
+
 def _is_active(key, scheduler):
     if key == 'backlog' and app.search_queue_scheduler.action.is_backlog_in_progress():
         return True
@@ -42,6 +59,11 @@ def _is_active(key, scheduler):
     if key == 'properFinder' and app.search_queue_scheduler.action.is_proper_search_in_progress():
         return True
 
+    if key in QUEUE_KEYS:
+        snapshot = _queue_snapshot(key, scheduler)
+        if snapshot is not None:
+            return bool(snapshot.get('running') or getattr(scheduler.action, 'amActive', False))
+
     try:
         return bool(scheduler.action.amActive)
     except AttributeError:
@@ -49,9 +71,9 @@ def _is_active(key, scheduler):
 
 
 def _queue_length(key, scheduler):
-    if key in ('searchQueue', 'forcedSearchQueue', 'snatchQueue'):
+    if key in QUEUE_KEYS:
         return scheduler.action.queue_length()
-    return 0
+    return None
 
 
 def _scheduler_to_json(key, name, scheduler):
@@ -63,7 +85,7 @@ def _scheduler_to_json(key, name, scheduler):
             'name': name,
         }
 
-    return {
+    result = {
         'key': key,
         'name': name,
         'isAlive': scheduler.is_alive(),
@@ -76,6 +98,10 @@ def _scheduler_to_json(key, name, scheduler):
         'isSilent': bool(scheduler.silent),
         'queueLength': _queue_length(key, scheduler),
     }
+    snapshot = _queue_snapshot(key, scheduler)
+    if snapshot is not None:
+        result['queueSnapshot'] = snapshot
+    return result
 
 
 def generate_schedulers():

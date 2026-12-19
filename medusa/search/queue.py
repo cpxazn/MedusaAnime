@@ -7,6 +7,7 @@ from __future__ import unicode_literals
 import datetime
 import logging
 import operator
+import posixpath
 import re
 import threading
 import time
@@ -46,6 +47,232 @@ log.logger.addHandler(logging.NullHandler())
 SEARCH_HISTORY = []
 SEARCH_HISTORY_SIZE = 100
 
+# Maximum time a search queue item waits for a queued snatch to complete.
+# A snatch item signals completion when it finishes, is aborted, or is stopped.
+SNATCH_COMPLETION_TIMEOUT = 300.0
+
+SNATCH_OUTCOME_SUCCESS = 'success'
+SNATCH_OUTCOME_FAILED = 'failed'
+SNATCH_OUTCOME_REJECTED = 'rejected'
+SNATCH_OUTCOME_TIMEOUT = 'timeout'
+SNATCH_OUTCOME_ABORTED = 'aborted'
+SNATCH_OUTCOME_CONFLICT = 'conflict'
+
+#: Admission statuses returned by :meth:`SnatchQueue.reserve_item`.
+SNATCH_STATUS_QUEUED = 'queued'
+SNATCH_STATUS_ALREADY_QUEUED = 'already_queued'
+SNATCH_STATUS_ALREADY_RUNNING = 'already_running'
+SNATCH_STATUS_CONFLICT = 'conflict'
+SNATCH_STATUS_REJECTED = 'rejected'
+
+#: Release fields compared when two snatches cover the same episodes.
+SNATCH_RELEASE_FIELDS = ('provider', 'name', 'url')
+
+
+def _series_identity(show):
+    """Return the (indexer, series id) identity a queue item belongs to."""
+    if show is None:
+        return (None, None)
+    series_id = getattr(show, 'series_id', None)
+    if series_id is None:
+        series_id = getattr(show, 'indexerid', None)
+    return (getattr(show, 'indexer', None), series_id)
+
+
+def _segment_identity(segment):
+    """Normalize an episode segment into an order-independent admission key.
+
+    Returns None when a segment cannot be expressed as episode numbers, which
+    makes callers fall back to a plain comparison.
+    """
+    if segment is None:
+        return ()
+    episodes = list(segment) if isinstance(segment, (list, tuple)) else [segment]
+    numbers = []
+    for episode in episodes:
+        season = getattr(episode, 'season', None)
+        number = getattr(episode, 'episode', None)
+        if season is None or number is None:
+            return None
+        numbers.append((season, number))
+    return tuple(sorted(set(numbers)))
+
+
+def _segments_match(segment, other_segment):
+    """Compare two segments per (season, episode) numbers, ignoring order."""
+    identity = _segment_identity(segment)
+    other_identity = _segment_identity(other_segment)
+    if identity is not None and other_identity is not None:
+        return identity == other_identity
+    return segment == other_segment
+
+
+def _admission_matches(item, show=None, segment=None, action=None, mode=None):
+    """Check whether a queued item carries the same search admission.
+
+    A None argument acts as a wildcard, keeping the historic (show, segment)
+    lookups working while new callers pass the full identity.
+    """
+    if show is not None and _series_identity(item.show) != _series_identity(show):
+        return False
+    if action is not None and getattr(item, 'action_id', None) != action:
+        return False
+    if mode is not None and getattr(item, 'manual_search_type', None) != mode:
+        return False
+    if segment is None:
+        return True
+    return _segments_match(getattr(item, 'segment', None), segment)
+
+
+def _submit_snatch(snatch_queue_item):
+    """Add a snatch item to the snatch queue and verify that it was accepted."""
+    scheduler = app.manual_snatch_scheduler
+    queue_action = scheduler.action if scheduler else None
+    if queue_action is None:
+        return False
+    accepted = queue_action.add_item(snatch_queue_item)
+    if accepted is False:
+        return False
+    if snatch_queue_item.added is not None or snatch_queue_item.started:
+        return True
+    if accepted is not None:
+        return bool(accepted)
+    if getattr(queue_action, 'current_item', None) is snatch_queue_item:
+        return True
+    action_queue = getattr(queue_action, 'queue', None)
+    return action_queue is not None and snatch_queue_item in action_queue
+
+
+def _wait_for_snatch(snatch_queue_item, timeout=None):
+    """Wait for a snatch item to complete and return its explicit outcome."""
+    if timeout is None:
+        timeout = SNATCH_COMPLETION_TIMEOUT
+
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if snatch_queue_item.completion_event.is_set():
+            return SNATCH_OUTCOME_SUCCESS if snatch_queue_item.success is True else SNATCH_OUTCOME_FAILED
+        if snatch_queue_item.stop.is_set():
+            snatch_queue_item.abort()
+            return SNATCH_OUTCOME_ABORTED
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return SNATCH_OUTCOME_TIMEOUT
+
+        snatch_queue_item.completion_event.wait(min(remaining, 0.1))
+
+
+def _queue_and_wait_for_snatch(snatch_queue_item, timeout=None):
+    """Submit a snatch and wait until it completes, is aborted, or times out."""
+    result_name = snatch_queue_item.search_result.name if snatch_queue_item.search_result else None
+    if not _submit_snatch(snatch_queue_item):
+        log.warning('Snatch queue rejected release: {name}', {'name': result_name})
+        return SNATCH_OUTCOME_REJECTED
+
+    outcome = _wait_for_snatch(snatch_queue_item, timeout=timeout)
+    if outcome == SNATCH_OUTCOME_TIMEOUT:
+        log.warning('Timed out waiting for snatch to complete: {name}', {'name': result_name})
+    elif outcome == SNATCH_OUTCOME_ABORTED:
+        log.warning('Snatch was aborted before completion: {name}', {'name': result_name})
+    elif outcome == SNATCH_OUTCOME_FAILED:
+        log.warning('Snatch did not succeed: {name}', {'name': result_name})
+    return outcome
+
+
+def _batch_snatch_succeeded(outcomes):
+    """Return True when at least one snatch in the batch was confirmed successful."""
+    return any(outcome == SNATCH_OUTCOME_SUCCESS for outcome in outcomes)
+
+
+def _queue_item_is_active(item):
+    """Return True while an item is a live thread or has not reported a result."""
+    if item is None:
+        return False
+    is_alive = getattr(item, 'is_alive', None)
+    alive = bool(is_alive()) if callable(is_alive) else False
+    return bool(alive
+                or getattr(item, 'inProgress', False)
+                or getattr(item, 'success', None) is None)
+
+
+def _snatch_release_identity(item):
+    """Return the release identity a snatch item submits, for conflict checks."""
+    admitted = getattr(item, '_admitted_release', None)
+    if admitted is not None:
+        return admitted
+    result = getattr(item, 'search_result', None)
+    if result is None:
+        return (None, None, None)
+    provider = getattr(result, 'provider', None)
+    get_provider_id = getattr(provider, 'get_id', None)
+    provider_id = get_provider_id() if callable(get_provider_id) else getattr(provider, 'name', None)
+    return (provider_id, getattr(result, 'name', None), getattr(result, 'url', None))
+
+
+def _reserve_manual_snatch(queue_action, snatch_queue_item):
+    """Admit a snatch through reserve_item, falling back to plain add_item."""
+    reserve_item = getattr(type(queue_action), 'reserve_item', None)
+    if callable(reserve_item):
+        return queue_action.reserve_item(snatch_queue_item)
+
+    accepted = queue_action.add_item(snatch_queue_item)
+    if accepted is False:
+        return SNATCH_STATUS_REJECTED, None, []
+    if accepted is not None and accepted is not snatch_queue_item:
+        return SNATCH_STATUS_ALREADY_QUEUED, accepted, []
+    if snatch_queue_item.added is None and not snatch_queue_item.started:
+        return SNATCH_STATUS_REJECTED, None, []
+    return SNATCH_STATUS_QUEUED, snatch_queue_item, []
+
+
+def queue_manual_snatch(snatch_queue_item, timeout=None):
+    """Admit or join a manual snatch and wait for its explicit outcome.
+
+    Identical work that is already pending or running is joined instead of
+    being submitted a second time, and a conflicting release returns at once.
+    Duplicate checking is atomic and the (bounded) wait never holds the lock.
+
+    :param snatch_queue_item: the SnatchQueueItem the caller wants executed.
+    :param timeout: maximum seconds to wait for the snatch to complete.
+
+    :return: tuple ``(outcome, queue_item)``; queue_item is the item whose
+        completion represents the work, or None when the queue rejected it.
+    """
+    scheduler = app.manual_snatch_scheduler
+    queue_action = scheduler.action if scheduler else None
+    result_name = snatch_queue_item.search_result.name if snatch_queue_item.search_result else None
+
+    if queue_action is None:
+        log.warning('Snatch queue is unavailable, not submitting: {name}', {'name': result_name})
+        return SNATCH_OUTCOME_REJECTED, None
+
+    status, active_item, conflicts = _reserve_manual_snatch(queue_action, snatch_queue_item)
+
+    if status == SNATCH_STATUS_CONFLICT:
+        active_result = getattr(active_item, 'search_result', None)
+        log.warning(
+            'Release {name} conflicts with the snatch already active for these episodes: {active}',
+            {'name': result_name, 'active': getattr(active_result, 'name', None)}
+        )
+        return SNATCH_OUTCOME_CONFLICT, active_item
+    if status == SNATCH_STATUS_REJECTED:
+        log.warning('Snatch queue rejected release: {name}', {'name': result_name})
+        return SNATCH_OUTCOME_REJECTED, None
+
+    waiting_for = snatch_queue_item if status == SNATCH_STATUS_QUEUED else active_item
+    if waiting_for is not snatch_queue_item:
+        log.info('Joining the snatch already in the queue for release: {name}', {'name': result_name})
+
+    outcome = _wait_for_snatch(waiting_for, timeout=timeout)
+    if outcome == SNATCH_OUTCOME_TIMEOUT:
+        log.warning('Timed out waiting for snatch to complete: {name}', {'name': result_name})
+    elif outcome == SNATCH_OUTCOME_ABORTED:
+        log.warning('Snatch was aborted before completion: {name}', {'name': result_name})
+    elif outcome == SNATCH_OUTCOME_FAILED:
+        log.warning('Snatch did not succeed: {name}', {'name': result_name})
+    return outcome, waiting_for
+
 
 class SearchQueue(generic_queue.GenericQueue):
     """Search queue class."""
@@ -56,14 +283,21 @@ class SearchQueue(generic_queue.GenericQueue):
         self.queue_name = 'SEARCHQUEUE'
         self.force = False
 
-    def is_in_queue(self, show, segment):
-        """Check if item is in queue."""
-        for cur_item in self.queue:
-            if isinstance(cur_item, (BacklogQueueItem, FailedQueueItem,
-                                     SnatchQueueItem, ManualSearchQueueItem)) \
-                    and cur_item.show == show and cur_item.segment == segment:
-                return True
-        return False
+    def is_in_queue(self, show, segment, action=None, mode=None):
+        """Check if a search for this show and segment is already queued.
+
+        :param show: Series the admission belongs to.
+        :param segment: Episode or list of episodes to search for.
+        :param action: Only match items with this action (e.g. BACKLOG_SEARCH).
+        :param mode: Only match manual searches with this mode ('episode'/'season').
+        """
+        with self.lock:
+            return any(
+                isinstance(cur_item, (BacklogQueueItem, FailedQueueItem,
+                                      SnatchQueueItem, ManualSearchQueueItem))
+                and _admission_matches(cur_item, show, segment, action, mode)
+                for cur_item in self.queue
+            )
 
     def pause_backlog(self):
         """Pause the backlog."""
@@ -80,53 +314,61 @@ class SearchQueue(generic_queue.GenericQueue):
 
     def is_backlog_in_progress(self):
         """Check is backlog is in progress."""
-        for cur_item in self.queue + [self.current_item]:
-            if isinstance(cur_item, BacklogQueueItem):
-                return True
-        return False
+        with self.lock:
+            for cur_item in self.queue + [self.current_item]:
+                if isinstance(cur_item, BacklogQueueItem):
+                    return True
+            return False
 
     def is_dailysearch_in_progress(self):
         """Check if daily search is in progress."""
-        for cur_item in self.queue + [self.current_item]:
-            if isinstance(cur_item, DailySearchQueueItem):
-                return True
-        return False
+        with self.lock:
+            for cur_item in self.queue + [self.current_item]:
+                if isinstance(cur_item, DailySearchQueueItem):
+                    return True
+            return False
 
     def is_proper_search_in_progress(self):
         """Check if proper search is in progress."""
-        for cur_item in self.queue + [self.current_item]:
-            if isinstance(cur_item, ProperSearchQueueItem):
-                return True
-        return False
+        with self.lock:
+            for cur_item in self.queue + [self.current_item]:
+                if isinstance(cur_item, ProperSearchQueueItem):
+                    return True
+            return False
 
     def queue_length(self):
         """Get queue lenght."""
-        length = {'backlog': 0, 'daily': 0}
-        for cur_item in self.queue:
-            if isinstance(cur_item, DailySearchQueueItem):
-                length['daily'] += 1
-            elif isinstance(cur_item, BacklogQueueItem):
-                length['backlog'] += 1
-        return length
+        with self.lock:
+            length = {'backlog': 0, 'daily': 0, 'proper': 0}
+            for cur_item in self.queue:
+                if isinstance(cur_item, DailySearchQueueItem):
+                    length['daily'] += 1
+                elif isinstance(cur_item, BacklogQueueItem):
+                    length['backlog'] += 1
+                elif isinstance(cur_item, ProperSearchQueueItem):
+                    length['proper'] += 1
+            return length
 
     def add_item(self, item):
         """Add item to queue."""
-        if isinstance(item, DailySearchQueueItem):
-            if not self.is_dailysearch_in_progress():
+        with self.lock:
+            if isinstance(item, DailySearchQueueItem):
+                if not self.is_dailysearch_in_progress():
+                    generic_queue.GenericQueue.add_item(self, item)
+                else:
+                    log.debug('Daily search already in the queue or in progress, skipping')
+            elif isinstance(item, ProperSearchQueueItem):
+                if not self.is_proper_search_in_progress():
+                    generic_queue.GenericQueue.add_item(self, item)
+                else:
+                    log.debug('Proper search already in the queue or in progress, skipping')
+            elif isinstance(item, (BacklogQueueItem, FailedQueueItem,
+                                   SnatchQueueItem, ManualSearchQueueItem)) \
+                    and not self.is_in_queue(item.show, item.segment, item.action_id,
+                                             getattr(item, 'manual_search_type', None)):
                 generic_queue.GenericQueue.add_item(self, item)
             else:
-                log.debug('Daily search already in the queue or in progress, skipping')
-        elif isinstance(item, ProperSearchQueueItem):
-            if not self.is_proper_search_in_progress():
-                generic_queue.GenericQueue.add_item(self, item)
-            else:
-                log.debug('Proper search already in the queue or in progress, skipping')
-        elif isinstance(item, (BacklogQueueItem, FailedQueueItem,
-                               SnatchQueueItem, ManualSearchQueueItem)) \
-                and not self.is_in_queue(item.show, item.segment):
-            generic_queue.GenericQueue.add_item(self, item)
-        else:
-            log.debug('Item already in the queue, skipping')
+                log.debug('Item already in the queue, skipping')
 
     def force_daily(self):
         """Force daily searched."""
@@ -144,26 +386,40 @@ class ForcedSearchQueue(generic_queue.GenericQueue):
         generic_queue.GenericQueue.__init__(self)
         self.queue_name = 'FORCEDSEARCHQUEUE'
 
-    def is_in_queue(self, show, segment):
-        """Verify if the show and segment (episode or number of episodes) are scheduled."""
-        for cur_item in self.queue:
-            if cur_item.show == show and cur_item.segment == segment:
-                return True
-        return False
+    def _active_searches_locked(self):
+        """Include work that has left pending but has not finished execution."""
+        yield from self.queue
+        if _queue_item_is_active(self.current_item):
+            yield self.current_item
 
-    def is_ep_in_queue(self, segment):
-        """Verify if the show and segment (episode or number of episodes) are scheduled."""
-        for cur_item in self.queue:
-            if isinstance(cur_item, (BacklogQueueItem, FailedQueueItem, ManualSearchQueueItem)) and cur_item.segment == segment:
-                return True
-        return False
+    def is_in_queue(self, show, segment, action=None, mode=None):
+        """Verify if the show and segment (episode or number of episodes) are scheduled.
+
+        :param show: Series the admission belongs to.
+        :param segment: Episode or list of episodes to search for.
+        :param action: Only match items with this action (e.g. FAILED_SEARCH).
+        :param mode: Only match manual searches with this mode ('episode'/'season').
+        """
+        with self.lock:
+            return any(_admission_matches(cur_item, show, segment, action, mode)
+                       for cur_item in self._active_searches_locked())
+
+    def is_ep_in_queue(self, segment, show=None, action=None, mode=None):
+        """Verify if the show and segment (episode or number of episodes) are scheduled.
+
+        Without a show this matches the segment on any series, as before.
+        """
+        with self.lock:
+            return any(_admission_matches(cur_item, show, segment, action, mode)
+                       for cur_item in self._active_searches_locked())
 
     def is_show_in_queue(self, show):
         """Verify if the show is queued in this queue as a BacklogQueueItem, ManualSearchQueueItem or FailedQueueItem."""
-        for cur_item in self.queue:
-            if isinstance(cur_item, (BacklogQueueItem, FailedQueueItem, ManualSearchQueueItem)) and cur_item.show.indexerid == show:
-                return True
-        return False
+        with self.lock:
+            for cur_item in self.queue:
+                if isinstance(cur_item, (BacklogQueueItem, FailedQueueItem, ManualSearchQueueItem)) and cur_item.show.indexerid == show:
+                    return True
+            return False
 
     def get_all_ep_from_queue(self, series_obj):
         """
@@ -174,11 +430,12 @@ class ForcedSearchQueue(generic_queue.GenericQueue):
         @return: A list of BacklogQueueItem, FailedQueueItem or FailedQueueItem items
         """
         ep_obj_list = []
-        for cur_item in self.queue:
-            if isinstance(cur_item, (BacklogQueueItem, FailedQueueItem, ManualSearchQueueItem)):
-                if series_obj and cur_item.show.identifier != series_obj.identifier:
-                    continue
-                ep_obj_list.append(cur_item)
+        with self.lock:
+            for cur_item in self.queue:
+                if isinstance(cur_item, (BacklogQueueItem, FailedQueueItem, ManualSearchQueueItem)):
+                    if series_obj and cur_item.show.identifier != series_obj.identifier:
+                        continue
+                    ep_obj_list.append(cur_item)
         return ep_obj_list
 
     def is_backlog_paused(self):
@@ -195,29 +452,34 @@ class ForcedSearchQueue(generic_queue.GenericQueue):
 
         It doesn't check what's in queue.
         """
-        if isinstance(self.current_item, (BacklogQueueItem, ManualSearchQueueItem, FailedQueueItem)):
-            return True
-        return False
+        with self.lock:
+            if isinstance(self.current_item, (BacklogQueueItem, ManualSearchQueueItem, FailedQueueItem)):
+                return True
+            return False
 
     def queue_length(self):
         """Get queue length."""
-        length = {'backlog_search': 0, 'manual_search': 0, 'failed': 0}
-        for cur_item in self.queue:
-            if isinstance(cur_item, FailedQueueItem):
-                length['failed'] += 1
-            elif isinstance(cur_item, ManualSearchQueueItem):
-                length['manual_search'] += 1
-            elif isinstance(cur_item, BacklogQueueItem):
-                length['backlog_search'] += 1
-        return length
+        with self.lock:
+            length = {'backlog_search': 0, 'manual_search': 0, 'failed': 0}
+            for cur_item in self.queue:
+                if isinstance(cur_item, FailedQueueItem):
+                    length['failed'] += 1
+                elif isinstance(cur_item, ManualSearchQueueItem):
+                    length['manual_search'] += 1
+                elif isinstance(cur_item, BacklogQueueItem):
+                    length['backlog_search'] += 1
+            return length
 
     def add_item(self, item):
         """Add a new ManualSearchQueueItem or FailedQueueItem to the ForcedSearchQueue."""
-        if isinstance(item, (ManualSearchQueueItem, FailedQueueItem, BacklogQueueItem)) and not self.is_ep_in_queue(item.segment):
-            # manual, snatch and failed searches
-            generic_queue.GenericQueue.add_item(self, item)
-        else:
-            log.debug('Item already in the queue, skipping')
+        with self.lock:
+            if isinstance(item, (ManualSearchQueueItem, FailedQueueItem, BacklogQueueItem)) \
+                    and not self.is_ep_in_queue(item.segment, item.show, item.action_id,
+                                                getattr(item, 'manual_search_type', None)):
+                # manual, snatch and failed searches
+                generic_queue.GenericQueue.add_item(self, item)
+            else:
+                log.debug('Item already in the queue, skipping')
 
 
 class SnatchQueue(generic_queue.GenericQueue):
@@ -230,17 +492,19 @@ class SnatchQueue(generic_queue.GenericQueue):
 
     def is_in_queue(self, show, segment):
         """
-        Check if the passed show and segment (episode of list of episodes) is in the queue.
+        Check if the passed show and segment (episode of list of episodes) is in queue.
 
         @param show: show object
         @param segment: list of episode objects
 
         @return: True or False
         """
-        for cur_item in self.queue:
-            if cur_item.show == show and cur_item.segment == segment:
-                return True
-        return False
+        with self.lock:
+            for cur_item in self.queue:
+                if _series_identity(cur_item.show) == _series_identity(show) and \
+                        _segments_match(cur_item.segment, segment):
+                    return True
+            return False
 
     def is_ep_in_queue(self, segment):
         """
@@ -250,10 +514,11 @@ class SnatchQueue(generic_queue.GenericQueue):
 
         @return: True or False
         """
-        for cur_item in self.queue:
-            if cur_item.segment == segment:
-                return True
-        return False
+        with self.lock:
+            for cur_item in self.queue:
+                if _segments_match(cur_item.segment, segment):
+                    return True
+            return False
 
     def queue_length(self):
         """
@@ -261,19 +526,84 @@ class SnatchQueue(generic_queue.GenericQueue):
 
         @return: length of queue
         """
-        return {'manual_snatch': len(self.queue)}
+        with self.lock:
+            return {'manual_snatch': len(self.queue)}
+
+    def _active_items_locked(self):
+        """Return pending and still-running snatch items while the lock is held."""
+        active = [(queue_item, 'pending') for queue_item in self.queue]
+        seen = set(id(queue_item) for queue_item, _state in active)
+        current = self.current_item
+        if current is not None and id(current) not in seen and _queue_item_is_active(current):
+            active.append((current, 'running'))
+        return active
+
+    def reserve_item(self, item):
+        """Atomically admit a snatch, join identical work, or report a conflict.
+
+        Work that already covers the same episodes counts whether it is still
+        pending or already moved to the running item, so an in-flight snatch
+        cannot be submitted twice. Finished work releases its episodes.
+
+        @param item: SnatchQueueItem to admit
+        @return: tuple ``(status, item, conflicts)`` where status is one of
+            ``queued``, ``already_queued``, ``already_running`` or ``conflict``.
+        """
+        requested_release = _snatch_release_identity(item)
+        requested_segment = _segment_identity(item.segment)
+        with self.lock:
+            for active_item, state in self._active_items_locked():
+                if _series_identity(item.show) != _series_identity(active_item.show):
+                    continue
+                active_segment = _segment_identity(active_item.segment)
+                if requested_segment is None or active_segment is None:
+                    if item.segment != active_item.segment:
+                        continue
+                elif requested_segment != active_segment:
+                    if set(requested_segment).isdisjoint(active_segment):
+                        continue
+                    return SNATCH_STATUS_CONFLICT, active_item, ['segment']
+                active_release = _snatch_release_identity(active_item)
+                if active_release == requested_release:
+                    return (
+                        SNATCH_STATUS_ALREADY_RUNNING if state == 'running' else SNATCH_STATUS_ALREADY_QUEUED,
+                        active_item,
+                        [],
+                    )
+                conflicts = [
+                    field
+                    for field, active_value, requested_value in zip(
+                        SNATCH_RELEASE_FIELDS, active_release, requested_release)
+                    if active_value != requested_value
+                ]
+                return SNATCH_STATUS_CONFLICT, active_item, conflicts
+
+            # Providers may rewrite the URL during submission. Join by the original pick.
+            item._admitted_release = requested_release
+            generic_queue.GenericQueue.add_item(self, item)
+            return SNATCH_STATUS_QUEUED, item, []
 
     def add_item(self, item):
         """
         Add a SnatchQueueItem queue item.
 
         @param item: SnatchQueueItem gueue object
+        @return: True when admitted, False when an active job already covers it
         """
-        if not self.is_in_queue(item.show, item.segment):
-            # backlog searches
-            generic_queue.GenericQueue.add_item(self, item)
+        status, active_item, conflicts = self.reserve_item(item)
+        if status == SNATCH_STATUS_QUEUED:
+            return True
+        if conflicts:
+            log.debug(
+                'Not adding item, release {release} conflicts with the active snatch {active}',
+                {
+                    'release': _snatch_release_identity(item)[1],
+                    'active': _snatch_release_identity(active_item)[1],
+                }
+            )
         else:
             log.debug("Not adding item, it's already in the queue")
+        return False
 
 
 class DailySearchQueueItem(generic_queue.QueueItem):
@@ -309,6 +639,7 @@ class DailySearchQueueItem(generic_queue.QueueItem):
             if not found_results:
                 log.info('No needed episodes found')
             else:
+                snatch_outcomes = []
                 for result in found_results:
                     # just use the first result for now
                     if result.seeders not in (-1, None) and result.leechers not in (-1, None):
@@ -337,17 +668,14 @@ class DailySearchQueueItem(generic_queue.QueueItem):
                     # Create the queue item
                     snatch_queue_item = SnatchQueueItem(result.series, result.episodes, result)
 
-                    # Add the queue item to the queue
-                    app.manual_snatch_scheduler.action.add_item(snatch_queue_item)
-
-                    self.success = False
-                    while snatch_queue_item.success is False:
-                        if snatch_queue_item.started and snatch_queue_item.success:
-                            self.success = True
-                        time.sleep(1)
+                    # Add the queue item to the queue and wait for its completion.
+                    # A batch succeeds when at least one snatch is confirmed successful.
+                    snatch_outcomes.append(_queue_and_wait_for_snatch(snatch_queue_item))
 
                     # give the CPU a break
                     time.sleep(common.cpu_presets[app.CPU_PRESET])
+
+                self.success = _batch_snatch_succeeded(snatch_outcomes)
 
         except Exception as error:
             self.success = False
@@ -444,11 +772,13 @@ class ManualSearchQueueItem(generic_queue.QueueItem):
             self.success = False
             log.debug(traceback.format_exc())
 
-        # Keep a list with the 100 last executed searches
-        fifo(SEARCH_HISTORY, self, SEARCH_HISTORY_SIZE)
-
         if self.success is None:
             self.success = False
+
+        self.completed_at = time.time()
+
+        # Keep a list with the 100 last executed searches
+        fifo(SEARCH_HISTORY, self, SEARCH_HISTORY_SIZE)
 
         # Push an update to any open Web UIs through the WebSocket
         msg = ws.Message('QueueItemUpdate', self.to_json)
@@ -480,6 +810,7 @@ class SnatchQueueItem(generic_queue.QueueItem):
         self.show = show
         self.results = None
         self.search_result = search_result
+        self.completion_event = threading.Event()
 
         self.to_json.update({
             'show': self.show.to_json(),
@@ -487,6 +818,17 @@ class SnatchQueueItem(generic_queue.QueueItem):
             'success': self.success,
             'searchResult': self.search_result.to_json()
         })
+
+    def abort(self):
+        """Signal completion for a snatch that was aborted before finishing."""
+        if self.success is None:
+            self.success = False
+        self.completion_event.set()
+
+    def finish(self):
+        """Mark the snatch job finished and wake any waiting search item."""
+        self.completion_event.set()
+        generic_queue.QueueItem.finish(self)
 
     def run(self):
         """Run manual snatch job."""
@@ -550,14 +892,18 @@ class SnatchQueueItem(generic_queue.QueueItem):
             ui.notifications.message('Error while snatching selected result',
                                      'Unable to snatch the result for <i>{name}</i>'.format(name=result.name))
 
-        if self.success is None:
-            self.success = False
+        finally:
+            if self.success is None:
+                self.success = False
 
-        # Push an update to any open Web UIs through the WebSocket
-        msg = ws.Message('QueueItemUpdate', self.to_json)
-        msg.push()
-
-        self.finish()
+            try:
+                # Push an update to any open Web UIs through the WebSocket
+                msg = ws.Message('QueueItemUpdate', self.to_json)
+                msg.push()
+            finally:
+                # Always wake waiters, including on early abort or unexpected exceptions.
+                self.completion_event.set()
+                self.finish()
 
 
 class BacklogQueueItem(generic_queue.QueueItem):
@@ -595,6 +941,7 @@ class BacklogQueueItem(generic_queue.QueueItem):
                 search_result = search_providers(self.show, self.segment)
 
                 if search_result:
+                    snatch_outcomes = []
                     for result in search_result:
                         # just use the first result for now
                         if result.seeders not in (-1, None) and result.leechers not in (-1, None):
@@ -623,17 +970,14 @@ class BacklogQueueItem(generic_queue.QueueItem):
                         # Create the queue item
                         snatch_queue_item = SnatchQueueItem(result.series, result.episodes, result)
 
-                        # Add the queue item to the queue
-                        app.manual_snatch_scheduler.action.add_item(snatch_queue_item)
-
-                        self.success = False
-                        while snatch_queue_item.success is False:
-                            if snatch_queue_item.started and snatch_queue_item.success:
-                                self.success = True
-                            time.sleep(1)
+                        # Add the queue item to the queue and wait for its completion.
+                        # A batch succeeds when at least one snatch is confirmed successful.
+                        snatch_outcomes.append(_queue_and_wait_for_snatch(snatch_queue_item))
 
                         # give the CPU a break
                         time.sleep(common.cpu_presets[app.CPU_PRESET])
+
+                    self.success = _batch_snatch_succeeded(snatch_outcomes)
                 else:
                     log.info('No needed episodes found during backlog search for: {name}',
                              {'name': self.show.name})
@@ -707,6 +1051,7 @@ class FailedQueueItem(generic_queue.QueueItem):
             search_result = search_providers(self.show, self.segment, forced_search=True)
 
             if search_result:
+                snatch_outcomes = []
                 for result in search_result:
                     # just use the first result for now
                     if result.seeders not in (-1, None) and result.leechers not in (-1, None):
@@ -735,17 +1080,14 @@ class FailedQueueItem(generic_queue.QueueItem):
                     # Create the queue item
                     snatch_queue_item = SnatchQueueItem(result.series, result.episodes, result)
 
-                    # Add the queue item to the queue
-                    app.manual_snatch_scheduler.action.add_item(snatch_queue_item)
-
-                    self.success = False
-                    while snatch_queue_item.success is False:
-                        if snatch_queue_item.started and snatch_queue_item.success:
-                            self.success = True
-                        time.sleep(1)
+                    # Add the queue item to the queue and wait for its completion.
+                    # A batch succeeds when at least one snatch is confirmed successful.
+                    snatch_outcomes.append(_queue_and_wait_for_snatch(snatch_queue_item))
 
                     # give the CPU a break
                     time.sleep(common.cpu_presets[app.CPU_PRESET])
+
+                self.success = _batch_snatch_succeeded(snatch_outcomes)
             else:
                 log.info('No needed episodes found during failed search for: {name}',
                          {'name': self.show.name})
@@ -832,6 +1174,8 @@ class ProperSearchQueueItem(generic_queue.QueueItem):
 
     def _get_proper_results(self):  # pylint: disable=too-many-locals, too-many-branches, too-many-statements
         """Retrieve a list of recently aired episodes, and search for these episodes in the different providers."""
+        if app.FREEZE_DOWNLOADED:
+            return []
         propers = {}
 
         # For each provider get the list of propers
@@ -1058,10 +1402,13 @@ class ProperSearchQueueItem(generic_queue.QueueItem):
                     continue
 
             # if the show is in our list and there hasn't been a proper already added for that particular episode
-            # then add it to our list of propers
+            # then add it to our list of propers. The source indexer is part of the identity: two shows on
+            # different indexers can share the same numeric show id.
             if best_result.indexerid != -1 and (
-                best_result.indexerid, best_result.actual_season, best_result.actual_episodes
-            ) not in list(map(operator.attrgetter('indexerid', 'actual_season', 'actual_episodes'), final_propers)):
+                best_result.indexer, best_result.indexerid, best_result.actual_season, best_result.actual_episodes
+            ) not in list(map(
+                operator.attrgetter('indexer', 'indexerid', 'actual_season', 'actual_episodes'), final_propers
+            )):
                 log.info('Found a desired proper: {name}', {'name': best_result.name})
                 final_propers.append(best_result)
 
@@ -1083,7 +1430,8 @@ class ProperSearchQueueItem(generic_queue.QueueItem):
             main_db_con = db.DBConnection()
             history_results = main_db_con.select(
                 'SELECT resource, proper_tags FROM history '
-                'WHERE showid = ? '
+                'WHERE indexer_id = ? '
+                'AND showid = ? '
                 'AND season = ? '
                 'AND episode IN ({episodes}) '
                 'AND quality = ? '
@@ -1093,7 +1441,7 @@ class ProperSearchQueueItem(generic_queue.QueueItem):
                         text_type(ep) for ep in candidate.actual_episodes
                     ),
                 ),
-                [candidate.indexerid, candidate.actual_season, candidate.quality,
+                [candidate.indexer, candidate.indexerid, candidate.actual_season, candidate.quality,
                  history_limit.strftime(History.date_format),
                  DOWNLOADED, SNATCHED, SNATCHED_PROPER, SNATCHED_BEST])
 
@@ -1170,10 +1518,95 @@ class ProperSearchQueueItem(generic_queue.QueueItem):
 class PostProcessQueue(generic_queue.GenericQueue):
     """Queue for queuing PostProcess queue objects."""
 
+    OPTION_FIELDS = (
+        'process_method', 'force', 'is_priority', 'delete_on', 'failed',
+        'proc_type', 'ignore_subs', 'process_single_resource', 'info_hash',
+        'client_type', 'episodes', 'priority_identity',
+    )
+
     def __init__(self):
         """Initialize the PostProcess queue object."""
         generic_queue.GenericQueue.__init__(self)
         self.queue_name = 'POSTPROCESSQUEUE'
+
+    @staticmethod
+    def _normalize_path(path):
+        """Normalize path separators and redundancies without breaking relative paths."""
+        if path is None:
+            return ''
+        value = str(path).replace('\\', '/')
+        if not value:
+            return ''
+        try:
+            return posixpath.normpath(value)
+        except (TypeError, ValueError):
+            return value
+
+    @staticmethod
+    def _normalize_resource_name(resource_name):
+        """Treat None and empty string as the same resource key."""
+        if resource_name is None:
+            return ''
+        return str(resource_name)
+
+    @staticmethod
+    def _normalize_episodes(episodes):
+        if episodes is None:
+            return ()
+        try:
+            return tuple(episodes)
+        except TypeError:
+            return (episodes,)
+
+    def _item_key(self, item):
+        """Build the normalized (path, resource_name) identity for an item."""
+        return (
+            self._normalize_path(getattr(item, 'path', None)),
+            self._normalize_resource_name(getattr(item, 'resource_name', None)),
+        )
+
+    def _item_options(self, item):
+        """Return comparable postprocess option values for an item."""
+        return (
+            getattr(item, 'process_method', None),
+            bool(getattr(item, 'force', False)),
+            bool(getattr(item, 'is_priority', False)),
+            bool(getattr(item, 'delete_on', False)),
+            bool(getattr(item, 'failed', False)),
+            getattr(item, 'proc_type', None),
+            bool(getattr(item, 'ignore_subs', False)),
+            bool(getattr(item, 'process_single_resource', False)),
+            getattr(item, 'info_hash', None),
+            getattr(item, 'client_type', None),
+            self._normalize_episodes(getattr(item, 'episodes', None)),
+            getattr(item, 'priority_identity', None),
+        )
+
+    def _is_current_item_active(self, item):
+        """Check whether a current item is still considered alive/active."""
+        if item is None:
+            return False
+        is_alive = getattr(item, 'is_alive', None)
+        alive = bool(is_alive()) if callable(is_alive) else False
+        return bool(
+            alive
+            or getattr(item, 'inProgress', False)
+            or getattr(item, 'success', None) is None
+        )
+
+    def _active_items_locked(self):
+        """Return active pending/running items while the queue lock is held."""
+        active = []
+        seen = set()
+        for queue_item in self.queue:
+            if queue_item is None or id(queue_item) in seen:
+                continue
+            seen.add(id(queue_item))
+            active.append((queue_item, 'pending'))
+        current = self.current_item
+        if current is not None and id(current) not in seen and self._is_current_item_active(current):
+            active.append((current, 'running'))
+        return active
 
     def is_in_queue(self, item):
         """
@@ -1184,10 +1617,9 @@ class PostProcessQueue(generic_queue.GenericQueue):
 
         :return: True or False
         """
-        for queue_item in self.queue:
-            if queue_item.path == item.path and queue_item.resource_name == item.resource_name:
-                return True
-        return False
+        key = self._item_key(item)
+        with self.lock:
+            return any(self._item_key(queue_item) == key for queue_item in self.queue)
 
     def is_running(self, item):
         """Check if the postprocess job is currently running based on its path and resource_name.
@@ -1197,10 +1629,13 @@ class PostProcessQueue(generic_queue.GenericQueue):
 
         :return: True or False
         """
-        if not self.current_item:
-            return False
-
-        return item.path == self.current_item.path and item.resource_name == self.current_item.resource_name
+        key = self._item_key(item)
+        with self.lock:
+            if not self.current_item:
+                return False
+            if not self._is_current_item_active(self.current_item):
+                return False
+            return self._item_key(self.current_item) == key
 
     def queue_length(self):
         """
@@ -1208,19 +1643,53 @@ class PostProcessQueue(generic_queue.GenericQueue):
 
         :return: length of queue
         """
-        return {'postprocess': len(self.queue)}
+        with self.lock:
+            return {'postprocess': len(self.queue)}
+
+    def reserve_item(self, item):
+        """Atomically admit, deduplicate or reject a postprocess item.
+
+        :return: tuple ``(status, item, conflicts)`` where status is one of
+            ``queued``, ``already_queued``, ``already_running`` or ``conflict``.
+        """
+        key = self._item_key(item)
+        options = self._item_options(item)
+        with self.lock:
+            for active_item, state in self._active_items_locked():
+                if self._item_key(active_item) != key:
+                    continue
+                if self._item_options(active_item) == options:
+                    status = 'already_running' if state == 'running' else 'already_queued'
+                    return status, active_item, []
+                active_options = self._item_options(active_item)
+                conflicts = [
+                    field for field, left, right in zip(self.OPTION_FIELDS, active_options, options)
+                    if left != right
+                ]
+                return 'conflict', active_item, conflicts
+
+            generic_queue.GenericQueue.add_item(self, item)
+            return 'queued', item, []
 
     def add_item(self, item):
         """
         Add a PostProcess queue item.
 
         :param item: PostProcess gueue object
+        :return: the queued item, or the matching active item when already queued/running
         """
-        if not self.is_in_queue(item) and not self.is_running(item):
-            # Add PostProcessQueueItem item.
-            generic_queue.GenericQueue.add_item(self, item)
-        else:
+        status, active_item, conflicts = self.reserve_item(item)
+        if status == 'queued':
+            return active_item
+        if status in ('already_queued', 'already_running'):
             log.debug("Not adding item, it's already in the queue")
+            return active_item
+        raise ValueError(
+            'Conflicting postprocess job {identifier} is already active; conflicting options: {conflicts}'.format(
+                identifier=getattr(active_item, 'identifier', None),
+                conflicts=', '.join(conflicts),
+            )
+        )
 
 
 def fifo(my_list, item, max_size=100):

@@ -25,9 +25,7 @@ from medusa.logger.adapters.style import BraceAdapter
 from medusa.session.core import MedusaSession
 
 from requests.compat import urljoin
-from requests.exceptions import ConnectionError, Timeout
-
-import ttl_cache
+from requests.exceptions import ConnectionError, RequestException, Timeout
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
@@ -218,77 +216,71 @@ def test_authentication(host=None, username=None, password=None, apikey=None):
         return result, 'Successfully connected to SABnzbd' if result else text
 
 
-@ttl_cache(60.0)
-def _get_nzb_queue(host=None):
-    """Return a list of all groups (nzbs) currently being donloaded or postprocessed."""
-    url = urljoin(app.SAB_HOST, 'api')
-    params = {
-        'mode': 'queue',
-        'apikey': app.SAB_APIKEY,
-        'output': 'json',
-        'failed_only': 0,
-        'limit': 100
-    }
+def _validate_sab_metadata(section, label):
+    """Validate optional SABnzbd pagination metadata."""
+    for key in ('noofslots', 'noofslots_total', 'start', 'limit', 'finish'):
+        if key in section:
+            value = section[key]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise DownloadClientConnectionException(
+                    'Invalid {0} metadata while fetching sabnzbd {1}.'.format(key, label))
 
+
+def _sab_section_complete(section):
+    """Return whether a returned SABnzbd page is a complete snapshot."""
+    slots = section['slots']
+    if section.get('start', 0) != 0 or len(slots) > section.get('limit', 100):
+        return False
+    totals = [section[key] for key in ('noofslots_total', 'noofslots') if key in section]
+    return bool(totals) and all(total == len(slots) for total in totals)
+
+
+def _get_sab_section(mode, host, api_key):
+    """Fetch fresh data: stale negative results can retire newly submitted downloads."""
+    url = urljoin(host, 'api')
+    params = {'mode': mode, 'apikey': api_key, 'output': 'json', 'failed_only': 0, 'limit': 100}
     try:
-        data = session.get_json(url, params=params, verify=False)
-    except ConnectionError as error:
-        raise DownloadClientConnectionException(f'Error while fetching sabnzbd queue. Error: {error}')
+        response = session.get(url, params=params, verify=False)
+        if response.status_code != 200:
+            raise ValueError('Unexpected HTTP status')
+        data = response.json()
+    except (RequestException, ValueError, TypeError, AttributeError) as error:
+        raise DownloadClientConnectionException('Failed SABnzbd ' + mode) from error
 
-    if not data:
-        log.info('Error connecting to sab, no data returned')
-    else:
-        # check the result and determine if it's good or not
-        result, _ = _check_sab_response(data)
-        if result:
-            return data
+    section = data.get(mode) if isinstance(data, dict) else None
+    if not isinstance(section, dict):
+        raise DownloadClientConnectionException('Invalid SABnzbd ' + mode)
+    for item in (data, section):
+        if item.get('error') or item.get('status') is False or item.get('success') is False:
+            raise DownloadClientConnectionException('SABnzbd reported an error: ' + mode)
 
-    return False
+    slots = section.get('slots')
+    if not isinstance(slots, list) or not all(
+            isinstance(slot, dict)
+            and isinstance(slot.get('nzo_id'), str) and slot['nzo_id']
+            and isinstance(slot.get('status'), str) and slot['status']
+            for slot in slots):
+        raise DownloadClientConnectionException(
+            'Invalid sabnzbd {0} slots.'.format(mode))
 
-
-@ttl_cache(60.0)
-def _get_nzb_history(host=None):
-    """Return a list of all groups (nzbs) currently in history."""
-    url = urljoin(app.SAB_HOST, 'api')
-
-    params = {
-        'mode': 'history',
-        'apikey': app.SAB_APIKEY,
-        'output': 'json',
-        'failed_only': 0,
-        'limit': 100
-    }
-
-    try:
-        data = session.get_json(url, params=params, verify=False)
-    except ConnectionError as error:
-        raise DownloadClientConnectionException(f'Error while fetching sabnzbd history. Error: {error}')
-
-    if not data:
-        log.info('Error connecting to sab, no data returned')
-    else:
-        # check the result and determine if it's good or not
-        result, _ = _check_sab_response(data)
-        if result:
-            return data
-
-    return False
+    _validate_sab_metadata(section, mode)
+    return section
 
 
 def get_nzb_by_id(nzo_id):
-    """Look in download queue and history for a specific nzb."""
-    nzb_active = _get_nzb_queue()
-    if nzb_active and nzb_active.get('queue'):
-        for nzb in nzb_active['queue']['slots']:
-            if nzb['nzo_id'] == nzo_id:
-                return nzb
-
-    nzb_history = _get_nzb_history()
-    if nzb_history and nzb_history.get('history'):
-        for nzb in nzb_history['history']['slots']:
-            if nzb['nzo_id'] == nzo_id:
-                return nzb
-
+    """Only consult history after a complete, successful current queue miss."""
+    if not isinstance(nzo_id, str) or not nzo_id.strip():
+        raise DownloadClientConnectionException('Missing SABnzbd identifier')
+    host, api_key = app.SAB_HOST, app.SAB_APIKEY
+    for mode in ('queue', 'history'):
+        section = _get_sab_section(mode, host, api_key)
+        if (host, api_key) != (app.SAB_HOST, app.SAB_APIKEY):
+            raise DownloadClientConnectionException('SABnzbd configuration changed during lookup')
+        for slot in section['slots']:
+            if slot['nzo_id'] == nzo_id:
+                return slot
+        if not _sab_section_complete(section):
+            raise DownloadClientConnectionException('Incomplete SABnzbd ' + mode)
     return False
 
 
@@ -315,25 +307,33 @@ def get_status(nzo_id):
 
     client_status = ClientStatus()
 
-    if nzb['status'] in ('Paused', 'Downloading', 'Downloaded', 'Failed', 'Extracting', 'Completed'):
-        client_status.set_status_string(nzb['status'])
-    else:
-        client_status.set_status_string('Downloading')
+    try:
+        nzb_status = nzb['status']
+        if not isinstance(nzb_status, str) or not nzb_status:
+            raise ValueError('Invalid status')
 
-    # Get Progress
-    if nzb['status'] == 'Completed':
-        client_status.progress = 100
-    elif nzb.get('percentage'):
-        client_status.progress = int(nzb['percentage'])
-
-    # Store destination
-    storage = nzb.get('storage', '')
-    if storage:
-        if basename(storage) == nzb.get('name'):
-            client_status.destination = storage
-            client_status.resource = nzb.get('nzb_name')
+        if nzb_status in ('Paused', 'Downloading', 'Downloaded', 'Failed', 'Extracting', 'Completed'):
+            client_status.set_status_string(nzb_status)
         else:
-            client_status.destination = dirname(storage)
-            client_status.resource = basename(storage)
+            client_status.set_status_string('Downloading')
+
+        # Get Progress
+        if nzb_status == 'Completed':
+            client_status.progress = 100
+        elif nzb.get('percentage'):
+            client_status.progress = int(nzb['percentage'])
+
+        # Store destination
+        storage = nzb.get('storage', '')
+        if storage:
+            if basename(storage) == nzb.get('name'):
+                client_status.destination = storage
+                client_status.resource = nzb.get('nzb_name')
+            else:
+                client_status.destination = dirname(storage)
+                client_status.resource = basename(storage)
+    except (KeyError, TypeError, ValueError) as error:
+        raise DownloadClientConnectionException(
+            'Incomplete data for SABnzbd item {0}. Error: {1}'.format(nzo_id, error)) from error
 
     return client_status

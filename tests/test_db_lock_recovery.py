@@ -37,6 +37,28 @@ def locked_database(monkeypatch, tmp_path):
     connection.close()
 
 
+def test_validated_batch_rechecks_under_writer_lock_after_commit_retry(locked_database):
+    database, other, sleep = locked_database
+    other.execute('BEGIN')
+    other.execute('SELECT * FROM records').fetchall()
+    sleep.side_effect = lambda seconds: other.rollback()
+    checks = []
+
+    def validate(connection, written):
+        assert connection.in_transaction
+        with pytest.raises(sqlite3.OperationalError, match='locked'):
+            other.execute('UPDATE records SET value = 10')
+        checks.append((written, connection.execute('SELECT value FROM records').fetchone()['value']))
+        if len(checks) == 4:
+            raise ValueError('changed during retry')
+
+    with pytest.raises(ValueError, match='changed during retry'):
+        database.mass_action(iter([['UPDATE records SET value = value + 1']]), transaction_check=validate)
+    assert checks == [(False, 0), (True, 1)] * 2
+    assert not database.connection.in_transaction
+    assert database.selectOne('SELECT value FROM records')['value'] == 0
+
+
 def read_record(database, method):
     """Read the same row through each public read interface."""
     query = 'SELECT value FROM records WHERE id = ?'

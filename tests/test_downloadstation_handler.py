@@ -394,9 +394,13 @@ def test_cleanup_after_switching_clients(client, database, monkeypatch):
 
     handler = DownloadHandler()
     qbittorrent = object.__new__(QBittorrentAPI)
+    qbittorrent.build_status_snapshot = Mock(return_value={})
     qbittorrent.get_status = Mock(return_value=None)
+    qbittorrent.confirm_status = Mock(return_value=None)
     handler._clean(qbittorrent)
-    qbittorrent.get_status.assert_called_once_with(HASH)
+    qbittorrent.build_status_snapshot.assert_called_once_with()
+    qbittorrent.get_status.assert_called_once_with(HASH, snapshot={})
+    qbittorrent.confirm_status.assert_called_once_with(HASH)
 
     monkeypatch.setattr(client, 'get_status', Mock(return_value=None))
     handler._clean(client)

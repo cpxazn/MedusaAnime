@@ -7,7 +7,7 @@ import functools
 import logging
 from unittest.mock import patch
 
-from medusa.common import HD1080p, Quality
+from medusa.common import HD1080p, Quality, WANTED
 from medusa.search.core import filter_results, maybe_rotate_anime_release_group, pick_result
 
 from mock.mock import Mock
@@ -34,6 +34,8 @@ class _AnimeFallbackSeries(object):
 class _EpisodeStub(object):
     def __init__(self, airdate):
         self.airdate = airdate
+        self.status = WANTED
+        self.location = ''
 
 
 def test_maybe_rotate_anime_release_group_switches_when_episode_is_overdue():

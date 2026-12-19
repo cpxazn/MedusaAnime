@@ -101,7 +101,7 @@ def test_daily_proper_and_backlog_do_not_block_each_other():
     queue.add_item(backlog_item)
 
     assert queue.queue == [daily_item, proper_item, backlog_item]
-    assert queue.queue_length() == {'backlog': 1, 'daily': 1}
+    assert queue.queue_length() == {'backlog': 1, 'daily': 1, 'proper': 1}
 
 
 def test_daily_searcher_repeated_ticks_never_stack(monkeypatch):

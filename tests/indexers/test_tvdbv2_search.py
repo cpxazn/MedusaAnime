@@ -186,3 +186,35 @@ def test_resolve_series_id_rejects_conflicting_imdb_match(requests_mock):
     assert create_indexer().resolve_series_id(
         'Test Show', imdb_id='tt1234567', year=2026
     ) is None
+
+
+@pytest.mark.parametrize('hit', [None, {}, {'id': 'abc', 'name': 'Foo'}, {'id': 5, 'name': '  '},
+                                 {'id': True, 'name': 'Foo'}, {'id': 1.5, 'name': 'Foo'},
+                                 {'id': '1_2', 'name': 'Foo'}, {'id': 0, 'name': 'Foo'}])
+def test_unusable_hits_are_not_zero_hits(requests_mock, hit):
+    mock_web_search(requests_mock, [hit])
+    with pytest.raises(IndexerUnavailable):
+        create_indexer().search('test')
+
+
+@pytest.mark.parametrize('payload', [{'error': 'bad', 'results': [{'hits': []}]},
+                                     {'results': [{'hits': [], 'error': 'bad'}]},
+                                     {'errors': ['bad'], 'results': [{'hits': []}]},
+                                     {'results': [{'hits': [], 'errors': ['bad']}]},
+                                     {'results': [{'hits': [], 'nbHits': 2}]}])
+def test_contradictory_empty_response(requests_mock, payload):
+    requests_mock.post(TVDB_WEB_SEARCH_URL, json=payload)
+    with pytest.raises(IndexerUnavailable):
+        create_indexer().search('test')
+
+
+@pytest.mark.parametrize('metadata', [
+    {'translations': ['bad']}, {'overviews': ['bad']}, {'aliases': 42},
+    {'overviews': {'eng': ['bad']}}, {'overviews': {'en': {'bad': True}}},
+    {'overview': ['bad']}, {'network': ['bad']}, {'latest_network': {'bad': True}},
+    {'network': 42}, {'overview': True}, {'first_air_date': ['bad']},
+])
+def test_mixed_bad_metadata_keeps_good_neighbor(requests_mock, metadata):
+    invalid = dict(metadata, id=2, name='Bad')
+    mock_web_search(requests_mock, [invalid, {'id': 123, 'name': 'Good'}])
+    assert [item['id'] for item in create_indexer().search('test')] == [123]

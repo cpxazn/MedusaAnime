@@ -58,10 +58,9 @@ def test_failed_download_handling_preserves_failure_status(
     assert item.success is False
     history_update.assert_called_once()
     assert history_update.call_args[0][0].status == ClientStatusEnum.FAILED.value | ClientStatusEnum.POSTPROCESSED.value
-    if delete_failed and failure_outcome == 'success':
-        delete_folder.assert_called_once_with(os.path.realpath(directory), check_empty=False)
-    else:
-        delete_folder.assert_not_called()
+    delete_folder.assert_not_called()
+    assert os.path.isdir(directory)
+    assert os.path.isfile(path) == (not delete_failed or failure_outcome != 'success')
     if failure_outcome == 'success':
         assert 'Failed Download Processing succeeded:' in result.output
     else:

@@ -1,4 +1,5 @@
 # coding=utf-8
+"""Tests for the qBittorrent client."""
 
 from medusa.clients.torrent.qbittorrent import QBittorrentAPI
 
@@ -256,7 +257,7 @@ def test_get_status_maps_qbittorrent_states(qbit_state, expected_status):
         'hash': info_hash,
         'state': qbit_state,
         'ratio': 0,
-        'downloaded': 100,
+        'downloaded': 1000 if expected_status == 'Completed' else 100,
         'size': 1000,
         'save_path': '/downloads',
         'content_path': '/downloads/show.mkv',
@@ -382,7 +383,7 @@ def test_torrent_completed(requests_mock):
     requests_mock.get(
         'http://localhost/api/v2/torrents/info',
         json=[{
-            'hash': 'aabbcc',
+            'hash': 'aabbccdd' * 5,
             'state': 'uploading',
             'ratio': 0,
             'downloaded': 1000,
@@ -397,7 +398,7 @@ def test_torrent_completed(requests_mock):
     client.api = (2, 0, 0)
     client.auth = True
 
-    actual = client.torrent_completed('aabbcc')
+    actual = client.torrent_completed('aabbccdd' * 5)
 
     # Then
     assert actual is True
@@ -408,3 +409,71 @@ def test_torrent_completed(requests_mock):
         and request.url.endswith('/api/v2/torrents/info')
     ]
     assert len(info_requests) == 1
+
+
+UPLOAD_STATES = (
+    'uploading',
+    'queuedUP',
+    'checkingUP',
+    'forcedUP',
+    'stalledUP',
+    'pausedUP',
+    'stoppedUP',
+)
+
+
+@pytest.mark.parametrize('qbit_state', UPLOAD_STATES)
+@pytest.mark.parametrize('progress_fields', [
+    {'progress': 0.0, 'downloaded': 1000, 'size': 1000},
+    {'progress': 0.5, 'downloaded': 1000, 'size': 1000},
+    {'progress': 0.99, 'downloaded': 1000, 'size': 1000},
+    {'progress': '0.999', 'downloaded': 1000, 'size': 1000},
+    {'progress': None, 'downloaded': 100, 'size': 1000},
+    {'progress': None, 'downloaded': '999', 'size': '1000'},
+    {'progress': None, 'downloaded': 0, 'size': 0},
+])
+def test_get_status_rejects_upload_state_with_incomplete_progress(qbit_state, progress_fields):
+    from medusa.helper.exceptions import DownloadClientConnectionException
+
+    info_hash = 'a' * 40
+    torrent = {
+        'hash': info_hash,
+        'state': qbit_state,
+        'ratio': 0,
+        'save_path': '/downloads',
+        'content_path': '/downloads/show.mkv',
+    }
+    torrent.update(progress_fields)
+
+    client = _make_qbittorrent_client()
+    client._get_torrents = lambda **kwargs: [torrent]
+
+    with pytest.raises(DownloadClientConnectionException):
+        client.get_status(info_hash)
+
+
+@pytest.mark.parametrize('qbit_state', UPLOAD_STATES)
+@pytest.mark.parametrize('progress_fields', [
+    {'progress': 1.0, 'downloaded': 0, 'size': 0},
+    {'progress': '1.0', 'downloaded': 'unused', 'size': 'unused'},
+    {'progress': None, 'downloaded': 1000, 'size': 1000},
+    {'progress': None, 'downloaded': '1000', 'size': '1000'},
+])
+def test_get_status_accepts_upload_state_at_100_percent(qbit_state, progress_fields):
+    info_hash = 'a' * 40
+    torrent = {
+        'hash': info_hash,
+        'state': qbit_state,
+        'ratio': 0,
+        'save_path': '/downloads',
+        'content_path': '/downloads/show.mkv',
+    }
+    torrent.update(progress_fields)
+
+    client = _make_qbittorrent_client()
+    client._get_torrents = lambda **kwargs: [torrent]
+
+    status = client.get_status(info_hash)
+
+    assert str(status) == 'Completed'
+    assert status.progress == 100

@@ -5,10 +5,12 @@ from __future__ import unicode_literals
 import gc
 import time
 import weakref
+from types import SimpleNamespace
 
 from medusa.clients.torrent.qbittorrent import QBittorrentAPI
 
 import pytest
+
 import ttl_cache
 
 
@@ -259,10 +261,17 @@ def test_typed_true_keeps_distinct_types():
     assert calls == [int, float]
 
 
-def test_qbittorrent_get_torrents_cache_isolated_by_arguments():
+def _torrent(info_hash='abcd' * 10, **extra):
+    return dict(hash=info_hash, name='large-response', state='downloading', progress=0.5,
+                save_path='/downloads', content_path='/downloads/large-response', ratio=0.0, **extra)
+
+
+def test_qbittorrent_get_torrents_fetches_fresh_by_arguments():
     calls = []
 
     class FakeResponse(object):
+        status_code = 200
+
         def __init__(self, payload):
             self.payload = payload
 
@@ -276,22 +285,22 @@ def test_qbittorrent_get_torrents_cache_isolated_by_arguments():
             self.username = None
             self.password = None
             self.url = self.host
-            self.session = type('Session', (), {'cookies': None})()
+            self.session = SimpleNamespace(cookies=None, request=self._session_request)
+            self.verify = False
             self.api = (2, 14, 0)
             self.auth = True
             self.response = None
 
-        def _request(self, method='get', params=None, data=None, files=None, cookies=None):
+        def _session_request(self, method, url, params=None, **kwargs):
             calls.append(dict(params or {}))
-            self.response = FakeResponse([{'hash': 'abc'}])
-            return True
+            return FakeResponse([_torrent()])
 
     client = TestQBittorrentAPI()
 
-    assert client._get_torrents() == [{'hash': 'abc'}]
-    assert client._get_torrents(filter='downloading') == [{'hash': 'abc'}]
-    assert client._get_torrents(category='tv') == [{'hash': 'abc'}]
-    assert client._get_torrents(sort='added_on') == [{'hash': 'abc'}]
+    assert client._get_torrents() == [_torrent()]
+    assert client._get_torrents(filter='downloading') == [_torrent()]
+    assert client._get_torrents(category='tv') == [_torrent()]
+    assert client._get_torrents(sort='added_on') == [_torrent()]
     assert calls == [
         {},
         {'filter': 'downloading'},
@@ -299,8 +308,8 @@ def test_qbittorrent_get_torrents_cache_isolated_by_arguments():
         {'sort': 'added_on'},
     ]
 
-    assert client._get_torrents() == [{'hash': 'abc'}]
-    assert len(calls) == 4
+    assert client._get_torrents() == [_torrent()]
+    assert len(calls) == 5 and calls[-1] == {}
 
 
 def test_qbittorrent_temporary_instances_release_memory():
@@ -308,6 +317,8 @@ def test_qbittorrent_temporary_instances_release_memory():
     response_refs = []
 
     class FakeResponse(object):
+        status_code = 200
+
         def __init__(self, payload):
             self.payload = payload
 
@@ -321,19 +332,16 @@ def test_qbittorrent_temporary_instances_release_memory():
             self.username = None
             self.password = None
             self.url = self.host
-            self.session = type('Session', (), {'cookies': None})()
+            self.session = SimpleNamespace(cookies=None, request=self._session_request)
+            self.verify = False
             self.api = (2, 14, 0)
             self.auth = True
             self.response = None
 
-        def _request(self, method='get', params=None, data=None, files=None, cookies=None):
+        def _session_request(self, method, url, params=None, **kwargs):
             sentinel = CacheValue()
-            payload = [{'hash': 'x' * 64, 'name': 'large-response', 'sentinel': sentinel} for _ in range(500)]
-            self.response = FakeResponse(payload)
-            self._response_sentinel = sentinel
-            return True
-
-    TestQBittorrentAPI._get_torrents = ttl_cache(0.05)(TestQBittorrentAPI._get_torrents.__wrapped__)
+            payload = [_torrent(format(i, '064x'), sentinel=sentinel) for i in range(500)]
+            return FakeResponse(payload)
 
     for index in range(300):
         client = TestQBittorrentAPI(host='http://localhost-{0}'.format(index))
@@ -343,10 +351,6 @@ def test_qbittorrent_temporary_instances_release_memory():
         del client
         del response
 
-    time.sleep(0.1)
-    trigger = TestQBittorrentAPI(host='http://localhost-trigger')
-    trigger._get_torrents()
-    del trigger
     gc.collect()
 
     assert all(client_ref() is None for client_ref in client_refs)

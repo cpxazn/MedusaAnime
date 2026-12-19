@@ -1,6 +1,7 @@
 # coding=utf-8
 """Tests for medusa/test_should_replace.py."""
 from __future__ import unicode_literals
+
 from medusa.common import ARCHIVED, DOWNLOADED, Quality, SKIPPED, SNATCHED, SNATCHED_BEST, SNATCHED_PROPER, WANTED
 from medusa.search import DAILY_SEARCH, PROPER_SEARCH
 
@@ -518,8 +519,9 @@ import pytest
         'expected': True
     },
 ])
-def test_should_replace(p):
-    """Run the test."""
+def test_should_replace(p, monkeypatch):
+    """Exercise the legacy upgrade policy."""
+    monkeypatch.setattr('medusa.app.FREEZE_DOWNLOADED', False)
     # Given
     ep_status = p['ep_status']
     cur_quality = p['cur_quality']

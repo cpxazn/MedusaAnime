@@ -6,6 +6,8 @@ from __future__ import unicode_literals
 import logging
 import os
 
+from dogpile.cache.api import NO_VALUE
+
 from medusa import app
 from medusa.cache import recommended_series_cache
 from medusa.helper.common import try_int
@@ -18,6 +20,7 @@ from medusa.show.recommendations import ExpiringList
 from medusa.show.recommendations.recommended import (
     BasePopular,
     RecommendedShow,
+    positive_id,
 )
 
 from requests.exceptions import RequestException
@@ -35,6 +38,12 @@ log.logger.addHandler(logging.NullHandler())
 
 
 missing_posters = ExpiringList(cache_timeout=3600 * 24 * 3)  # Cache 3 days
+
+TRAKT_RECOMMENDED_NAMESPACE = 'trakt'
+
+
+def _is_japanese_show(show):
+    return 'jp' in [getattr(show, 'country', None), getattr(show, 'language', None)]
 
 
 def create_key_from_trakt_series(namespace, fn, **kw):
@@ -68,8 +77,10 @@ class TraktPopular(BasePopular):
         self.default_img_src = 'trakt-default.png'
         self.tvdb_api_v2 = indexerApi(INDEXER_TVDBV2).indexer()
 
-    @recommended_series_cache.cache_on_arguments(namespace='trakt', function_key_generator=create_key_from_trakt_series)
-    def _create_recommended_show(self, show, subcat=None):
+    @recommended_series_cache.cache_on_arguments(
+        namespace=TRAKT_RECOMMENDED_NAMESPACE,
+        function_key_generator=create_key_from_trakt_series)
+    def _cached_recommended_show(self, show, subcat=None):
         """Create the RecommendedShow object from the returned showobj."""
         rec_show = RecommendedShow(
             self,
@@ -115,10 +126,28 @@ class TraktPopular(BasePopular):
         # As the method below requires a lot of resources, i've only enabled it when
         # the shows language or country is 'jp' (japanese). Looks a litle bit akward,
         # but alternative is a lot of resource used
-        if 'jp' in [show.country, show.language]:
+        if _is_japanese_show(show):
             rec_show.flag_as_anime(show.tvdb)
 
         return rec_show
+
+    def _create_recommended_show(self, show, subcat=None):
+        """Return a cached recommendation, refreshing a derived Japanese anime miss."""
+        key = create_key_from_trakt_series(TRAKT_RECOMMENDED_NAMESPACE, None)(self, show)
+        cached = recommended_series_cache.get(key)
+        if cached is not NO_VALUE:
+            # A Trakt key can outlive its TVDB mapping. Never attach a new
+            # AniDB identity to the old recommendation or reuse its poster.
+            ids = getattr(cached, 'ids', None)
+            if ((isinstance(ids, dict) and positive_id(ids.get('tvdb_id')) != positive_id(show.tvdb))
+                    or (not isinstance(ids, dict) and _is_japanese_show(show))):
+                return self._cached_recommended_show.refresh(self, show, subcat=subcat)
+            if (_is_japanese_show(show) and not getattr(cached, 'is_anime', False)
+                    and hasattr(cached, 'flag_as_anime')):
+                if cached.flag_as_anime(show.tvdb):
+                    recommended_series_cache.set(key, cached)
+            return cached
+        return self._cached_recommended_show(show, subcat=subcat)
 
     def get_removed_from_medusa(self):
         """

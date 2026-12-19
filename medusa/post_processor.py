@@ -28,6 +28,7 @@ import sys
 from builtins import object
 from builtins import str
 from collections import OrderedDict
+from contextlib import ExitStack
 
 import adba
 
@@ -49,10 +50,12 @@ from medusa.common import (
     SNATCHED_BEST,
     SNATCHED_PROPER,
 )
+from medusa.episode_replacement import Replacement
 from medusa.helper.common import (
     episode_num,
     pretty_file_size,
     remove_extension,
+    subtitle_extensions,
 )
 from medusa.helper.exceptions import (
     EpisodeNotFoundException,
@@ -81,6 +84,69 @@ from six import viewitems
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
+
+# Companion files which may legitimately be moved or deleted alongside a media
+# file. Media files and unrecognized extensions never qualify as sidecars, so
+# other episodes sharing a name prefix (E10 for E1) cannot be captured by an
+# associated file search.
+ASSOCIATED_EXTENSIONS = frozenset(
+    ['nfo', 'jpg', 'jpeg', 'png', 'gif', 'bmp', 'webp'] + subtitle_extensions)
+
+
+class _PriorityWrites:
+    """Keep a replayable batch and check publication before each traversal."""
+
+    def __init__(self, queries, replacement):
+        self.queries = tuple(queries)
+        self.replacement = replacement
+
+    def __iter__(self):
+        self.replacement.verify_published()
+        return iter(self.queries)
+
+
+class _PriorityOwners:
+    """Snapshot the episode identities allowed to own each old or proposed location."""
+
+    query = 'SELECT indexer, showid, season, episode, location FROM tv_episodes WHERE location != ?'
+
+    def __init__(self, episodes, target, replacement):
+        self.replacement = replacement
+        self.target = self._key(target)
+        self.before = {self._key(path): set() for path in replacement.old}
+        self.before[self.target] = set()
+        self.after = {path: set() for path in self.before}
+        for ep in episodes:
+            owner = (ep.series.indexer, ep.series.series_id, ep.season, ep.episode)
+            if ep.location:
+                path = self._key(ep.location)
+                self.before.setdefault(path, set()).add(owner)
+                self.after.setdefault(path, set())
+            self.after[self.target].add(owner)
+
+    @staticmethod
+    def _key(path):
+        return os.path.normcase(os.path.abspath(path))
+
+    def check(self, rows, written=False):
+        expected = self.after if written else self.before
+        actual = {path: set() for path in expected}
+        for row in rows:
+            path = self._key(row['location'])
+            owner = (row['indexer'], row['showid'], row['season'], row['episode'])
+            if path in actual:
+                if owner in actual[path]:
+                    raise EpisodePostProcessingFailedException('Duplicate priority destination owner')
+                actual[path].add(owner)
+            elif owner in self.after[self.target]:
+                raise EpisodePostProcessingFailedException('Priority episode moved to another location')
+        if actual != expected:
+            raise EpisodePostProcessingFailedException('Priority destination ownership changed')
+
+    def validate(self, connection, written):
+        """Use the existing SQLite writer transaction, not a second wrapper lock."""
+        self.check(connection.execute(self.query, ['']), written)
+        self.replacement.verify_published()
 
 
 class PostProcessor(object):
@@ -114,10 +180,13 @@ class PostProcessor(object):
         self.release_name = None
         self.is_proper = False
         self.is_priority = is_priority
+        self.priority_source = None
         self._output = []
         self.version = None
         self.anidb_episode = None
         self.manually_searched = False
+        self._replacement = None
+        self.installing = False
         self.info_hash = None
         self.item_resources = OrderedDict([('file name', self.file_name),
                                            ('relative path', self.rel_path),
@@ -193,31 +262,84 @@ class PostProcessor(object):
             ))
             return self.EXISTS_LARGER if new_size < old_size else self.EXISTS_SMALLER
 
-    def list_associated_files(self, file_path, subfolders=False, subtitles_only=False, refine=False):
+    @staticmethod
+    def _subtitle_folders():
+        """Return allowed direct child names, never a shared absolute path."""
+        configured = app.SUBTITLES_DIR or ''
+        folders = {'subs', 'subtitles'}
+        if configured and not os.path.isabs(configured) and '..' not in configured.split(os.sep):
+            folders.add(os.path.normpath(configured).casefold())
+        return folders
+
+    def _association_inputs(self, file_path, source, subfolders):
+        """Discover candidates, competing stems and archive name for a single call."""
+        files = self._search_files(file_path)
+        # A recursive walk may capture the same episode name in another season.
+        # Search only conventional subtitle folders and an explicitly configured
+        # relative folder. Never infer ownership in a shared absolute directory.
+        if subfolders:
+            folders = self._subtitle_folders()
+            for name in next(os.walk(source), (None, [], None))[1]:
+                if name.casefold() not in folders:
+                    continue
+                folder = os.path.join(source, name)
+                if (os.path.isdir(folder) and not os.path.islink(folder) and
+                        not helpers.is_hidden_folder(folder)):
+                    files.extend(self._search_files(os.path.join(folder, '')))
+        # Another video may own a matching stem (E1.OVA.mkv, E1.en.mkv) or
+        # share it under a different extension. Leave ambiguous companions alone.
+        others = {os.path.splitext(os.path.basename(path))[0].lower() for path in files
+                  if helpers.has_media_extension(path) and os.path.abspath(path) != os.path.abspath(file_path)}
+        files = [path for path in files if not os.path.islink(path) and os.path.isfile(path)]
+
+        archive_basename = self._rar_basename(file_path, [
+            path for path in files if os.path.dirname(os.path.abspath(path)) == source
+        ])
+        return files, others.__contains__, archive_basename
+
+    def list_associated_files(self, file_path, subfolders=False, subtitles_only=False, refine=False, index=None):
         """
         For a given file path search for associated files and return their absolute paths.
 
+        Only recognized companion files (subtitles, metadata and images) whose stem is the
+        media file's stem, optionally followed by a language or marker tag behind a
+        non-alphanumeric boundary, qualify as sidecars. Media files are explicitly excluded
+        so that other episodes such as ``E10.mkv`` or ``Season 02/E1.mkv`` can never be
+        associated with ``E1.mkv``. Non-subtitle sidecars are limited to the directory of
+        the processed file; subtitles may also live in a designated subtitle
+        folder directly below the media directory.
+
         :param file_path: path of the file to check for associated files
-        :param subfolders: also search visible subfolders for associated files
+        :param subfolders: also search visible subfolders for associated subtitles
         :param subtitles_only: list only associated subtitles
         :param refine: refine the associated files with additional options
+        :param index: optional phase-local read-only directory inventory
         :return: A list containing all files which are associated to the given file
         """
-        files = self._search_files(file_path, subfolders=subfolders)
-
-        # file path to the video file that is being processed (without extension)
+        source = os.path.dirname(os.path.abspath(file_path))
+        if os.path.isdir(file_path) or os.path.normcase(os.path.realpath(source)) != os.path.normcase(source):
+            return []
+        source_dir = source
         processed_file_name = os.path.splitext(os.path.basename(file_path))[0].lower()
-
-        processed_names = (processed_file_name,)
-        archive_basename = self._rar_basename(file_path, files)
+        processed_names = [processed_file_name]
+        if index is None:
+            files, competing, archive_basename = self._association_inputs(file_path, source, subfolders)
+        else:
+            if refine:
+                raise ValueError('Indexed discovery is read-only')
+            files, competing, archive_basename = index.lookup(file_path, processed_file_name, subfolders)
         if archive_basename:
-            processed_names += (archive_basename,)
+            processed_names.append(archive_basename.rstrip('.'))
 
         associated_files = set()
         for found_file in files:
 
             # Exclude the video file we are post-processing
-            if found_file == file_path:
+            if os.path.abspath(found_file) == os.path.abspath(file_path):
+                continue
+
+            # Explicitly exclude media files: those are other episodes, not sidecars
+            if helpers.has_media_extension(found_file):
                 continue
 
             # Exclude non-subtitle files with the 'only subtitles' option
@@ -229,8 +351,22 @@ class PostProcessor(object):
                 continue
 
             file_name = os.path.basename(found_file).lower()
-            if file_name.startswith(processed_names):
-                associated_files.add(found_file)
+            stem, extension = os.path.splitext(file_name)
+            # Only recognized companion extensions may be associated with the file
+            if extension[1:] not in ASSOCIATED_EXTENSIONS:
+                continue
+
+            # Only subtitles may live outside the directory of the media file, e.g. in a
+            # release subfolder or in the configured subtitles directory passed as path.
+            if extension[1:] not in subtitle_extensions and \
+                    os.path.dirname(os.path.abspath(found_file)) != source_dir:
+                continue
+
+            if not self._stem_matches_media(stem, processed_names, extension[1:]):
+                continue
+            if competing(stem) or any(competing(stem[:m.start()]) for m in re.finditer(r'[._ -]', stem)):
+                continue
+            associated_files.add(found_file)
 
         if associated_files:
             self.log(u'Found the following associated files for {0}: {1}'.format
@@ -241,6 +377,26 @@ class PostProcessor(object):
             self.log(u'No associated files were found for {0}'.format(file_path), logger.DEBUG)
 
         return list(associated_files)
+
+    @staticmethod
+    def _stem_matches_media(stem, media_stems, extension):
+        """Require an exact stem or a known companion tag, not just punctuation."""
+        for media_stem in media_stems:
+            if stem == media_stem:
+                return True
+            if not media_stem or not stem.startswith(media_stem):
+                continue
+            if PostProcessor._companion_tag(stem[len(media_stem):], extension):
+                return True
+        return False
+
+    @staticmethod
+    def _companion_tag(suffix, extension):
+        """Recognize the same tag boundaries during indexing and final matching."""
+        if extension in subtitle_extensions:
+            return re.fullmatch(r'[._ -](?:[a-z]{2,3}(?:[-_][a-z]{2,4})?|forced|default|foreign)'
+                                r'(?:\.(?:forced|hi|sdh|default|foreign|cc))*', suffix)
+        return extension != 'nfo' and re.fullmatch(r'[-.](?:thumb|poster|fanart|banner|landscape|cover)', suffix)
 
     def _refine_associated_files(self, files):
         """
@@ -265,7 +421,10 @@ class PostProcessor(object):
 
         if files_to_delete:
             self.log(u'Deleting following associated files: {0}'.format(files_to_delete), logger.DEBUG)
-            self._delete(list(files_to_delete))
+            if self._replacement is None:
+                self._delete(list(files_to_delete))
+            else:
+                self._replacement.discard_after_commit(files_to_delete)
 
         return files - files_to_delete
 
@@ -320,12 +479,18 @@ class PostProcessor(object):
     def _rar_basename(file_path, files):
         """Return the matching archive's lowercase basename with a trailing dot, or None."""
         video_name = os.path.basename(file_path)
+        for path, names in PostProcessor._archive_members(files):
+            if video_name in names:
+                return os.path.splitext(os.path.basename(path))[0].lower() + '.'
+
+    @staticmethod
+    def _archive_members(files):
+        """Yield readable archives in discovery order (including unconventional extensions)."""
         for path in files:
             try:
                 if not os.path.isfile(path) or not rarfile.is_rarfile(path):
                     continue
-                if video_name in rarfile.RarFile(path).namelist():
-                    return os.path.splitext(os.path.basename(path))[0].lower() + '.'
+                yield path, rarfile.RarFile(path).namelist()
             except NeedFirstVolume:
                 continue
             except (OSError, RarError) as error:
@@ -513,6 +678,22 @@ class PostProcessor(object):
         action = {'copy': copy, 'move': move, 'hardlink': hardlink, 'symlink': symlink, 'reflink': reflink, 'keeplink': keeplink}.get(self.process_method)
         # Subtitle action should be move in case of hardlink|symlink|reflink as downloaded subtitle is not part of torrent
         subtitle_action = {'copy': copy, 'move': move, 'hardlink': move, 'symlink': move, 'reflink': move}.get(self.process_method)
+        replacement = self._replacement
+        if replacement is not None:
+            # Staging permissions must not leak to the library or shared source inodes.
+            transfer = {'move': helpers.copy_file, 'symlink': helpers.copy_file,
+                        'copy': helpers.copy_file, 'hardlink': helpers.link,
+                        'keeplink': helpers.symlink, 'reflink': helpers.reflink_file}[self.process_method]
+
+            def stage(source, target):
+                replacement.stage(source, target, transfer, self.process_method)
+
+            action = stage
+            if subtitle_action is move:
+                def subtitle_action(source, target):
+                    replacement.stage(source, target, helpers.copy_file, 'move')
+            else:
+                subtitle_action = stage
         self._combined_file_operation(file_path, new_path, new_basename, associated_files=associated_files,
                                       action=action, subtitles=subtitles, subtitle_action=subtitle_action)
 
@@ -995,6 +1176,167 @@ class PostProcessor(object):
             self.log(u'Setting to clean Kodi library as we are going to replace the file')
             app.KODI_LIBRARY_CLEAN_PENDING = True
 
+    def _install(self, ep_obj, episodes, new_ep_quality, new_ep_version):
+        """Prepare names under episode locks, publish verified files and persist the batch."""
+        for cur_ep in episodes:
+            if self.release_name:
+                self.log(u'Found release name {0}'.format(self.release_name), logger.DEBUG)
+                cur_ep.release_name = self.release_name
+            elif self.file_name:
+                # If we can't get the release name we expect, save the original release name instead
+                self.log(u'Using original release name {0}'.format(self.file_name), logger.DEBUG)
+                cur_ep.release_name = self.file_name
+            else:
+                cur_ep.release_name = u''
+
+            cur_ep.status = DOWNLOADED
+            cur_ep.quality = new_ep_quality
+            cur_ep.subtitles = u''
+            cur_ep.subtitles_searchcount = 0
+            cur_ep.subtitles_lastsearch = u'0001-01-01 00:00:00'
+            cur_ep.is_proper = self.is_proper
+            cur_ep.version = new_ep_version
+            cur_ep.manually_searched = self.manually_searched
+
+            if self.release_group:
+                cur_ep.release_group = self.release_group
+            else:
+                cur_ep.release_group = u''
+
+        # find the destination folder
+        try:
+            proper_path = ep_obj.proper_path()
+            proper_absolute_path = os.path.join(ep_obj.series.validate_location, proper_path)
+            dest_path = os.path.dirname(proper_absolute_path)
+        except ShowDirectoryNotFoundException:
+            raise EpisodePostProcessingFailedException(u"Unable to post-process an episode if the show dir '{0}' "
+                                                       u"doesn't exist, quitting".format(ep_obj.series.location))
+
+        self.log(u'Destination folder for this episode: {0}'.format(dest_path), logger.DEBUG)
+
+        # create any folders we need
+        if not helpers.make_dirs(dest_path):
+            raise EpisodePostProcessingFailedException('Unable to create destination folder to the files')
+
+        # figure out the base name of the resulting episode file
+        if app.RENAME_EPISODES:
+            orig_extension = self.file_name.rpartition('.')[-1]
+            new_base_name = os.path.basename(proper_path)
+            new_file_name = new_base_name + '.' + orig_extension
+
+        else:
+            # if we're not renaming then there's no new base name, we'll just use the existing name
+            new_base_name = None
+            new_file_name = self.file_name
+
+        if self._replacement is None and os.path.lexists(os.path.join(dest_path, new_file_name)):
+            raise EpisodePostProcessingFailedException('Destination already exists without an episode owner')
+
+        # add to anidb
+        if ep_obj.series.is_anime and app.ANIDB_USE_MYLIST:
+            self._add_to_anidb_mylist(self.file_path)
+
+        try:
+            # do the action to the episode and associated files to the show dir
+            if self.process_method in ['copy', 'hardlink', 'move', 'symlink', 'reflink', 'keeplink']:
+                if not self.process_method == 'hardlink':
+                    if helpers.is_file_locked(self.file_path, False):
+                        raise EpisodePostProcessingFailedException('File is locked for reading')
+
+                if self.priority_source is not None:
+                    # Priority authorizes only this descriptor, never discovered sidecars.
+                    if self._replacement is None or self.process_method != 'copy' or self.is_priority is not True:
+                        raise EpisodePostProcessingFailedException('Invalid priority installation')
+                    self.priority_source.verify()
+                    target = os.path.join(dest_path, new_file_name)
+                    owners = _PriorityOwners(episodes, target, self._replacement)
+                    owners.check(db.DBConnection().select(owners.query, ['']))
+                    self._replacement.stage(self.file_path, target, self.priority_source.copy, 'copy')
+                    owners.check(db.DBConnection().select(owners.query, ['']))
+                else:
+                    self.post_process_action(self.file_path, dest_path, new_base_name, bool(app.MOVE_ASSOCIATED_FILES),
+                                             app.USE_SUBTITLES and bool(ep_obj.series.subtitles))
+                if self._replacement is not None:
+                    self._replacement.publish()
+                    if self.priority_source is not None:
+                        self._replacement.verify_published()
+            else:
+                logger.log(u"'{0}' is an unknown file processing method. "
+                           u"Please correct your app's usage of the API.".format(self.process_method), logger.WARNING)
+                raise EpisodePostProcessingFailedException('Unable to move the files to their new home')
+        except (OSError, IOError) as error:
+            self.log(u'Unable to move file {0} to {1}: {2!r}'.format
+                     (self.file_path, dest_path, error), logger.ERROR)
+            raise EpisodePostProcessingFailedException('Unable to move the files to their new home')
+
+        sql_l = []
+        episode_updates = []
+        for cur_ep in episodes:
+            cur_ep.location = os.path.join(dest_path, new_file_name)
+            if not cur_ep.location or not os.path.isfile(cur_ep.location):
+                raise EpisodePostProcessingFailedException('Missing processed episode')
+            ep_sql = cur_ep.get_sql()
+            if not ep_sql:
+                return None
+            sql_l.append(ep_sql)
+            episode_updates.append(cur_ep.to_json())
+
+        connection = db.DBConnection()
+        if self.priority_source is not None:
+            owners.check(connection.select(owners.query, ['']))
+            writes = _PriorityWrites(sql_l, self._replacement)
+            results = tv_series.commit_episode_changes(connection, writes, [ep_obj.series],
+                                                       expected_rowcount=1, transaction_check=owners.validate)
+        else:
+            options = {'expected_rowcount': 1} if self._replacement is not None else {}
+            results = tv_series.commit_episode_changes(connection, sql_l, [ep_obj.series], **options)
+        if not results or len(results) != len(sql_l) or any(result is None for result in results):
+            return None
+        return episode_updates
+
+    def _check_freeze(self, existing):
+        """Only explicit priority on this import authorizes replacing library files."""
+        if app.FREEZE_DOWNLOADED and self.is_priority is not True and any(existing):
+            # Preserve the incoming resource; it is not a failed download.
+            self.installing = True
+            raise EpisodePostProcessingFailedException('Existing episode frozen; priority import required')
+
+    def _replace(self, ep_obj, quality, version):
+        """Protect the old files and restore fields used by naming on failure."""
+        episodes = list({id(ep): ep for ep in [ep_obj] + ep_obj.related_episodes}.values())
+        with ExitStack() as locks, ExitStack() as restore:
+            for episode in sorted(episodes, key=id):
+                locks.enter_context(episode.lock)
+                # Episode.location recalculates size and get_sql resets dirty. Restore the
+                # original backing fields directly, without invoking either setter.
+                restore.callback(vars(episode).update, vars(episode).copy())
+
+            old = {ep.location for ep in episodes if ep.location and os.path.lexists(ep.location)}
+            self._check_freeze(old)
+            for path in list(old):
+                owners = db.DBConnection().select(
+                    'SELECT indexer, showid, season, episode FROM tv_episodes WHERE location = ?', [path])
+                expected = {(ep.series.indexer, ep.series.series_id, ep.season, ep.episode)
+                            for ep in episodes if ep.location == path}
+                actual = {(row['indexer'], row['showid'], row['season'], row['episode']) for row in owners}
+                if actual != expected:
+                    raise EpisodePostProcessingFailedException('Cannot verify exclusive episode ownership: ' + path)
+                old.update(self.list_associated_files(path, subfolders=True))
+            if old or self.priority_source is not None:
+                # First imports also need atomic no-clobber publication and rollback.
+                self._replacement = locks.enter_context(Replacement(old, priority_source=self.priority_source))
+                locks.callback(setattr, self, '_replacement', None)
+            updates = self._install(ep_obj, episodes, quality, version)
+            if updates is None:
+                return False
+            restore.pop_all()
+            if self._replacement is not None:
+                self._replacement.commit()
+
+        for episode_data in updates:
+            ws.Message('episodeUpdated', episode_data).push()
+        return True
+
     def process(self):
         """
         Post-process a given file.
@@ -1039,6 +1381,8 @@ class PostProcessor(object):
 
         # try to find the file info
         (series_obj, season, episodes, quality, version) = self._find_info()
+        if self.priority_source is not None:
+            self.priority_source.verify()
         if not series_obj:
             raise EpisodePostProcessingFailedException(u"This show isn't in your list, you need to add it "
                                                        u'before post-processing an episode')
@@ -1047,6 +1391,8 @@ class PostProcessor(object):
 
         # retrieve/create the corresponding Episode objects
         ep_obj = self._get_ep_obj(series_obj, season, episodes)
+        self._check_freeze(ep.location and os.path.lexists(ep.location)
+                           for ep in [ep_obj] + ep_obj.related_episodes)
         old_ep_quality = ep_obj.quality
 
         # get the quality of the episode we're processing
@@ -1135,29 +1481,14 @@ class PostProcessor(object):
             self.log(u"This download is marked a priority download so I'm going to replace "
                      u'an existing file if I find one')
 
-        # try to find out if we have enough space to perform the copy or move action.
-        if not helpers.is_file_locked(self.file_path, False):
-            if not verify_freespace(self.file_path, os.path.dirname(ep_obj.series._location),
-                                    [ep_obj] + ep_obj.related_episodes):
-                self.log(u'Not enough space to continue post-processing, exiting', logger.WARNING)
-                return False
-        else:
-            self.log(u'Unable to determine needed filespace as the source file is locked for access')
-
-        # delete the existing file (and company)
-        for cur_ep in [ep_obj] + ep_obj.related_episodes:
-            try:
-                self._delete(cur_ep.location, associated_files=True)
-                # clean up any left over folders
-                if cur_ep.location:
-                    helpers.delete_empty_folders(os.path.dirname(cur_ep.location), keep_dir=ep_obj.series._location)
-            except (OSError, IOError) as error:
-                raise EpisodePostProcessingFailedException(u'Unable to delete the existing files. '
-                                                           u'Error: {msg}'.format(msg=error))
-
-            # set the status of the episodes
-            # for cur_ep in [ep_obj] + ep_obj.related_episodes:
-            #    cur_ep.status = common.Quality.composite_status(common.SNATCHED, new_ep_quality)
+        # Failures past validation are local installation errors, not bad downloads.
+        self.installing = True
+        if helpers.is_file_locked(self.file_path, False):
+            raise EpisodePostProcessingFailedException('File is locked for reading')
+        # An upgrade must fit before the old file is retired.
+        if not verify_freespace(self.file_path, os.path.dirname(ep_obj.series._location), []):
+            self.log(u'Not enough space to continue post-processing, exiting', logger.WARNING)
+            return False
 
         # if the show directory doesn't exist then make it if desired
         if not os.path.isdir(ep_obj.series._location) and app.CREATE_MISSING_SHOW_DIRS:
@@ -1176,38 +1507,11 @@ class PostProcessor(object):
             # get metadata for the show (but not episode because it hasn't been fully processed)
             ep_obj.series.write_metadata(True)
 
-        # update the ep info before we rename so the quality & release name go into the name properly
-        sql_l = []
+        self._replacement = None
+        if not self._replace(ep_obj, new_ep_quality, new_ep_version):
+            return False
 
-        for cur_ep in [ep_obj] + ep_obj.related_episodes:
-            with cur_ep.lock:
-
-                if self.release_name:
-                    self.log(u'Found release name {0}'.format(self.release_name), logger.DEBUG)
-                    cur_ep.release_name = self.release_name
-                elif self.file_name:
-                    # If we can't get the release name we expect, save the original release name instead
-                    self.log(u'Using original release name {0}'.format(self.file_name), logger.DEBUG)
-                    cur_ep.release_name = self.file_name
-                else:
-                    cur_ep.release_name = u''
-
-                cur_ep.status = DOWNLOADED
-                cur_ep.quality = new_ep_quality
-                cur_ep.subtitles = u''
-                cur_ep.subtitles_searchcount = 0
-                cur_ep.subtitles_lastsearch = u'0001-01-01 00:00:00'
-                cur_ep.is_proper = self.is_proper
-                cur_ep.version = new_ep_version
-                cur_ep.manually_searched = self.manually_searched
-
-                if self.release_group:
-                    cur_ep.release_group = self.release_group
-                else:
-                    cur_ep.release_group = u''
-
-                sql_l.append(cur_ep.get_sql())
-
+        self.installing = False
         # Just want to keep this consistent for failed handling right now
         nzb_release_name = naming.determine_release_name(self.folder_path, self.nzb_name)
         if nzb_release_name is not None:
@@ -1215,61 +1519,9 @@ class PostProcessor(object):
         else:
             self.log(u"Couldn't determine NZB release name, aborting", logger.WARNING)
 
-        # find the destination folder
-        try:
-            proper_path = ep_obj.proper_path()
-            proper_absolute_path = os.path.join(ep_obj.series.validate_location, proper_path)
-            dest_path = os.path.dirname(proper_absolute_path)
-        except ShowDirectoryNotFoundException:
-            raise EpisodePostProcessingFailedException(u"Unable to post-process an episode if the show dir '{0}' "
-                                                       u"doesn't exist, quitting".format(ep_obj.series.location))
-
-        self.log(u'Destination folder for this episode: {0}'.format(dest_path), logger.DEBUG)
-
-        # create any folders we need
-        if not helpers.make_dirs(dest_path):
-            raise EpisodePostProcessingFailedException('Unable to create destination folder to the files')
-
-        # figure out the base name of the resulting episode file
-        if app.RENAME_EPISODES:
-            orig_extension = self.file_name.rpartition('.')[-1]
-            new_base_name = os.path.basename(proper_path)
-            new_file_name = new_base_name + '.' + orig_extension
-
-        else:
-            # if we're not renaming then there's no new base name, we'll just use the existing name
-            new_base_name = None
-            new_file_name = self.file_name
-
-        # add to anidb
-        if ep_obj.series.is_anime and app.ANIDB_USE_MYLIST:
-            self._add_to_anidb_mylist(self.file_path)
-
-        try:
-            # do the action to the episode and associated files to the show dir
-            if self.process_method in ['copy', 'hardlink', 'move', 'symlink', 'reflink', 'keeplink']:
-                if not self.process_method == 'hardlink':
-                    if helpers.is_file_locked(self.file_path, False):
-                        raise EpisodePostProcessingFailedException('File is locked for reading')
-
-                self.post_process_action(self.file_path, dest_path, new_base_name, bool(app.MOVE_ASSOCIATED_FILES),
-                                         app.USE_SUBTITLES and bool(ep_obj.series.subtitles))
-            else:
-                logger.log(u"'{0}' is an unknown file processing method. "
-                           u"Please correct your app's usage of the API.".format(self.process_method), logger.WARNING)
-                raise EpisodePostProcessingFailedException('Unable to move the files to their new home')
-        except (OSError, IOError) as error:
-            self.log(u'Unable to move file {0} to {1}: {2!r}'.format
-                     (self.file_path, dest_path, error), logger.ERROR)
-            raise EpisodePostProcessingFailedException('Unable to move the files to their new home')
-
-        sql_l = []
-        episode_updates = []
-        # download subtitles
+        # These hooks can write to the database or create new sidecars themselves.
         for cur_ep in [ep_obj] + ep_obj.related_episodes:
             with cur_ep.lock:
-                cur_ep.location = os.path.join(dest_path, new_file_name)
-
                 if app.USE_SUBTITLES and ep_obj.series.subtitles:
                     cur_ep.refresh_subtitles()
                     cur_ep.download_subtitles()
@@ -1281,21 +1533,6 @@ class PostProcessor(object):
                     cur_ep.create_meta_files()
                 except Exception:
                     logger.log(u'Could not create/update meta files. Continuing with post-processing...')
-
-                ep_sql = cur_ep.get_sql()
-                if ep_sql:
-                    sql_l.append(ep_sql)
-                    episode_updates.append(cur_ep.to_json())
-
-        # now that processing has finished, we can put the info in the DB.
-        # If we do it earlier, then when processing fails, it won't try again.
-        if sql_l:
-            main_db_con = db.DBConnection()
-            results = tv_series.commit_episode_changes(main_db_con, sql_l, [ep_obj.series])
-            if results and all(result is not None for result in results):
-                # Refresh open UIs only after all processed episodes have been saved.
-                for episode_data in episode_updates:
-                    ws.Message('episodeUpdated', episode_data).push()
 
         # log it to history episode and related episodes (multi-episode for example)
         for cur_ep in [ep_obj] + ep_obj.related_episodes:

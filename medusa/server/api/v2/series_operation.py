@@ -3,13 +3,24 @@
 from __future__ import unicode_literals
 
 import logging
+import os
+import stat
+from functools import partial
 
-from medusa import app, db, notifiers, ui, ws
+from medusa import app, db, helpers, notifiers, subtitles, ui, ws
 from medusa.helper.exceptions import ShowDirectoryNotFoundException
 from medusa.logger.adapters.style import BraceAdapter
+from medusa.season_discovery import AssociationIndex, _stamp
+from medusa.season_organizer import (
+    OrganizeConflictError,
+    OrganizeExecutionError,
+    _norm_path,
+    _validate_inside_show_dir,
+    organize_season_folders,
+)
 from medusa.server.api.v2.base import BaseRequestHandler
 from medusa.server.api.v2.series import SeriesHandler
-from medusa.tv.episode import Episode, EpisodeNumber
+from medusa.tv.episode import AbsoluteNumber, AirByDateNumber, Episode, EpisodeNumber, RelativeNumber
 from medusa.tv.series import Series, SeriesIdentifier
 
 from requests.compat import quote_plus
@@ -18,6 +29,321 @@ from tornado.escape import json_decode
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
+
+
+_PAGE_SIZE = 900  # Also below the traditional SQLite 999-bind limit for ID rechecks.
+_OWNER_COLUMNS = 'episode_id, indexer, showid, season, episode, location, absolute_number, airdate, name'
+
+
+def _file_stamp(path):
+    """Capture stable lstat identity (including ns mtime/ctime, excluding atime) for regular files."""
+    stamp = _stamp(path)
+    if not stat.S_ISREG(stamp.mode):
+        raise OSError('Not a regular file: {0}'.format(path))
+    return stamp
+
+
+def _rename_targets(source, destination, companions):
+    """Mirror Episode.rename's suffix offsets, including rename_ep_file's subtitle language rule."""
+    yield destination
+    base = os.path.splitext(source)[0]
+    target = os.path.splitext(destination)[0]
+    parent = os.path.dirname(destination)
+    for path in companions:
+        subfolder = os.path.dirname(path).replace(os.path.dirname(source), '')
+        length = len(base) + len(subfolder)
+        if length == 0 or length > len(path):
+            prefix, suffix = os.path.splitext(path)
+        else:
+            prefix, suffix = path[:length], path[length:]
+        if not suffix or os.sep in suffix:
+            raise ValueError('Ambiguous companion suffix')
+        language = os.path.splitext(prefix)[1][1:]
+        if suffix[1:] in helpers.subtitle_extensions and language in subtitles.subtitle_code_filter():
+            suffix = '.' + language + suffix
+        yield target.replace(parent, parent + subfolder) + suffix
+
+
+class _RenameBatch(object):
+    """Request-local ownership and companion index with live validation across moves."""
+
+    def __init__(self, series):
+        self.series = series
+        self.identity = series.indexer, series.series_id
+        self.root = series.location
+        self.con = db.DBConnection()
+        self.reserved = set()
+        self.batch_paths = set()
+        self.index = AssociationIndex()
+        self._pending_targets = ()
+        self._discover_series()
+
+    def _version(self):
+        # Other connections change data_version; Medusa threads share one connection.
+        row = self.con.selectOne('SELECT data_version, total_changes() AS changes FROM pragma_data_version')
+        return row['data_version'], row['changes']
+
+    def _series_rows(self):
+        # Read only this series' rows (O(series_size)), including unlocated rows for duplicate checks.
+        after = None
+        while True:
+            clause = '' if after is None else 'episode_id > ? AND '
+            args = () if after is None else (after,)
+            rows = self.con.select(
+                # Episode.get_sql writes the full row. Snapshot all fields so
+                # rediscovery vetoes stale groups without per-episode reloads.
+                'SELECT * FROM tv_episodes WHERE ' + clause +
+                'indexer = ? AND showid = ? ORDER BY episode_id LIMIT ?',
+                args + self.identity + (_PAGE_SIZE,))
+            yield from rows
+            if len(rows) < _PAGE_SIZE:
+                break
+            after = rows[-1]['episode_id']
+
+    def _check_foreign_paths(self, paths):
+        # Stream one snapshot without installing a callback on the shared
+        # connection. Decode TEXT and BLOB aliases identically, once per row.
+        with db.db_locks[self.con.filename]:
+            cursor = self.con.connection.cursor()
+            try:
+                cursor.row_factory = None
+                cursor.execute(
+                    'SELECT CAST(location AS BLOB) FROM tv_episodes WHERE indexer IS NOT ? OR showid IS NOT ?',
+                    self.identity)
+                while True:
+                    rows = cursor.fetchmany(_PAGE_SIZE)
+                    if not rows:
+                        break
+                    for raw, in rows:
+                        if raw:
+                            key = _norm_path(db.DBConnection._unicode_text_factory(raw))
+                            if key in paths:
+                                self.owners[key] = None
+            finally:
+                cursor.close()
+
+    def _discover_series(self):
+        self.version = self._version()
+        self.expected = {}
+        self.owners = {}
+        self.selectors = {}
+        for row in self._series_rows():
+            if row['location']:
+                owners = self.owners.setdefault(_norm_path(row['location']), [])
+                if owners is not None:
+                    owners.append(row)
+            keys = [(row['season'], row['episode'])]
+            if self.series.is_anime and row['absolute_number']:
+                keys.append(('absolute', row['absolute_number']))
+            if isinstance(row['airdate'], int) and row['airdate'] > 1:
+                keys.append(('date', row['airdate']))
+            for key in keys:
+                self.selectors[key] = None if key in self.selectors else row
+
+    def _discover(self):
+        self._discover_series()
+        self._check_foreign_paths(self.batch_paths)
+
+    def _current(self):
+        # Never infer which rows changed from a counter alone. Every expected row
+        # must have changed from the old source to the previously unowned target.
+        # Prove that by primary key, then check the entire change budget. Any
+        # extra write (including rollback) or independent commit requires rediscovery.
+        if not self.expected:
+            return self._version() == self.version
+        external, local = self.version
+        expected_version = external, local + len(self.expected)
+        ids = list(self.expected)
+        for start in range(0, len(ids), _PAGE_SIZE):
+            chunk = ids[start:start + _PAGE_SIZE]
+            rows = self.con.select(
+                'SELECT ' + _OWNER_COLUMNS + ', total_changes() AS changes, '
+                '(SELECT data_version FROM pragma_data_version) AS version '
+                'FROM tv_episodes WHERE episode_id IN (' + ','.join('?' for _ in chunk) + ')', chunk)
+            if len(rows) != len(chunk):
+                return False
+            for row in rows:
+                if (row.pop('version'), row.pop('changes')) != expected_version:
+                    return False
+                expected = self.expected[row['episode_id']]
+                if any(expected[column] != value for column, value in row.items()):
+                    return False
+        self.version = expected_version
+        self.expected = {}
+        return True
+
+    def _group(self, key):
+        row = self.selectors.get(key)
+        if not row or not row['location']:
+            return []
+        owners = self.owners.get(_norm_path(row['location']))
+        if not owners or any(self.selectors.get((item['season'], item['episode'])) != item for item in owners):
+            return []
+        return [row] + sorted((item for item in owners if item != row),
+                              key=lambda item: (item['season'], item['episode']))
+
+    def _resolve_episode(self, row):
+        season, ep_num = row['season'], row['episode']
+        cached = self.series.episodes.get(season, {}).get(ep_num)
+        if cached is not None:
+            if not cached.dirty and cached.location == row['location'] and cached.name == row['name']:
+                return cached
+        # Previewing a later group must not populate the shared episode cache.
+        return Episode(self.series, season, ep_num)
+
+    def _guard(self, key, group, before, episode, destination, companions):
+        source = group[0]['location']
+        try:
+            if (self.root != self.series.location or self.identity != (self.series.indexer, self.series.series_id)
+                    or _file_stamp(source) != before or not os.path.isabs(source)):
+                return False
+            if not self.index.validate_for(source, companions):
+                self.index.invalidate()
+                return False
+            objects = [episode] + episode.related_episodes
+            actual = {(ep.season, ep.episode, ep.location) for ep in objects if ep.series is self.series}
+            if len(objects) != len(group) or episode.location != source or actual != {
+                    (row['season'], row['episode'], row['location']) for row in group}:
+                return False
+            for path in {row['location'] for row in group}.union(companions):
+                _validate_inside_show_dir(path, self.root)
+            if not helpers.has_media_extension(source):
+                return False
+            if companions and source != os.path.abspath(source):
+                return False  # Raw suffix offsets would disagree with absolute companion paths.
+            targets = list(_rename_targets(source, destination, companions))
+            for path in targets:
+                _validate_inside_show_dir(path, self.root, allow_missing_leaf=True)
+                if os.path.lexists(path):
+                    return False
+        except (OSError, ValueError, OrganizeConflictError):
+            self.index.invalidate()
+            return False
+        paths = {_norm_path(path) for path in targets + companions}
+        if len(paths) != len(targets) + len(companions) or paths & self.reserved:
+            return False
+        # Discovery is only a hint: new companions or naming changes must
+        # also be checked, and a changed DB invalidates the entire batch.
+        uncovered = paths - self.batch_paths
+        self.batch_paths.update(uncovered)
+        if not self._current():
+            self._discover()
+            if self._version() != self.version:
+                return False
+        elif uncovered:
+            self._check_foreign_paths(uncovered)
+            if self._version() != self.version:
+                self._discover()
+                if self._version() != self.version:
+                    return False
+        if self._group(key) != group or any(path in self.owners for path in paths):
+            return False
+        self.reserved.update(paths)
+        self.expected = {row['episode_id']: dict(row, location=destination) for row in group}
+        self._pending_targets = list(zip(companions, targets[1:]))
+        return True
+
+    def _on_move(self, old_location, new_location, result, related_results):
+        target_map = dict(self._pending_targets)
+        self._pending_targets = ()
+        if not result or any(not ok for _, ok in related_results):
+            self.index.invalidate()
+            return
+        moves = [(old_location, new_location)]
+        for src, _ in related_results:
+            dst = target_map.get(src)
+            if not dst:
+                self.index.invalidate()
+                return
+            moves.append((src, dst))
+        self.index.apply_moves(moves)
+
+    def run(self, slugs):
+        """Freeze requested groups before writes; fresh reads may veto but never retarget them."""
+        plans = {}
+        for slug in slugs:
+            number = EpisodeNumber.from_slug(slug, strict=True)
+            if isinstance(number, RelativeNumber):
+                key = number.season, number.episode
+            elif isinstance(number, AbsoluteNumber):
+                key = 'absolute', number.episode
+            elif isinstance(number, AirByDateNumber):
+                key = 'date', number.air_date.toordinal()
+            else:
+                continue
+            row = self.selectors.get(key)
+            if row and row['location']:
+                path = _norm_path(row['location'])
+                if path not in plans:
+                    plans[path] = key, self._group(key)
+
+        ready = []
+        upfront_paths = []
+        for key, group in plans.values():
+            if not group:
+                continue
+            try:
+                before = _file_stamp(group[0]['location'])
+            except (OSError, ValueError):
+                continue
+            objects = [self._resolve_episode(row) for row in group]
+            episode = objects[0]
+            previous = episode.related_episodes
+            episode.related_episodes = objects[1:]
+            upfront_paths.append(group[0]['location'])
+            try:
+                ext = os.path.splitext(group[0]['location'])[1]
+                source = group[0]['location']
+                destination = os.path.normpath(os.path.join(self.root, episode.proper_path())) + ext
+                upfront_paths.append(destination)
+                # Include possible sidecars before the scan. Episode.rename
+                # still decides which candidates actually move at guard time.
+                _validate_inside_show_dir(source, self.root)
+                stem = os.path.splitext(os.path.basename(source))[0].lower()
+                candidates, _, _ = self.index.lookup(source, stem, True)
+                upfront_paths.extend(candidates)
+                upfront_paths.extend(_rename_targets(source, destination, candidates))
+            except Exception:
+                pass
+            finally:
+                episode.related_episodes = previous
+            ready.append((key, group, before, objects))
+
+        if ready:
+            self.batch_paths = {_norm_path(path) for path in upfront_paths}
+            self._check_foreign_paths(self.batch_paths)
+            if self._version() != self.version:
+                self._discover()
+
+        with helpers.defer_empty_folder_cleanup():
+            for key, group, before, objects in ready:
+                self.index.refresh_if_stale()
+                episode = objects[0]
+                previous = episode.related_episodes
+                episode.related_episodes = objects[1:]
+                try:
+                    episode.rename(
+                        guard=partial(self._guard, key, group, before),
+                        association_index=self.index,
+                        on_move=self._on_move,
+                    )
+                finally:
+                    episode.related_episodes = previous
+                # A move can succeed even when SQLite rejects or ignores the
+                # update. Publish only persisted locations, never detached
+                # metadata or dirty flags, and never on an exception.
+                for row, obj in zip(group, objects):
+                    # Another reader may have populated the cache since preview.
+                    cached = self.series.episodes.get(row['season'], {}).get(row['episode'])
+                    if cached is None or cached is obj or obj.location == row['location']:
+                        continue
+                    with cached.lock:
+                        persisted = self.con.selectOne(
+                            'SELECT location FROM tv_episodes WHERE episode_id = ? AND indexer = ? AND showid = ? '
+                            'AND season = ? AND episode = ?',
+                            (row['episode_id'],) + self.identity + (row['season'], row['episode']))
+                        if persisted and persisted['location'] == obj.location:
+                            cached._location = obj.location
 
 
 class SeriesOperationHandler(BaseRequestHandler):
@@ -92,44 +418,9 @@ class SeriesOperationHandler(BaseRequestHandler):
             except ShowDirectoryNotFoundException:
                 return self._bad_request("Can't rename episodes when the show dir is missing.")
 
-            main_db_con = db.DBConnection()
-            for episode_slug in episodes:
-                episode_number = EpisodeNumber.from_slug(episode_slug)
-                if not episode_number:
-                    continue
-
-                episode = Episode.find_by_series_and_episode(series, episode_number)
-                if not episode:
-                    continue
-
-                # this is probably the worst possible way to deal with double eps
-                # but I've kinda painted myself into a corner here with this stupid database
-                ep_result = main_db_con.select(
-                    'SELECT location '
-                    'FROM tv_episodes '
-                    'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ? AND 5=5',
-                    [series.indexer, series.series_id, episode.season, episode.episode])
-
-                if not ep_result:
-                    log.warning('Unable to find an episode for {episode}, skipping', {'episode': episode})
-                    continue
-
-                related_eps_result = main_db_con.select(
-                    'SELECT season, episode '
-                    'FROM tv_episodes '
-                    'WHERE location = ? AND episode != ?',
-                    [ep_result[0]['location'], episode.episode]
-                )
-
-                root_ep_obj = episode
-                root_ep_obj.related_episodes = []
-
-                for cur_related_ep in related_eps_result:
-                    related_ep_obj = series.get_episode(cur_related_ep['season'], cur_related_ep['episode'])
-                    if related_ep_obj not in root_ep_obj.related_episodes:
-                        root_ep_obj.related_episodes.append(related_ep_obj)
-
-                root_ep_obj.rename()
+            batch = _RenameBatch(series)
+            with batch.index.rename_session():
+                batch.run(episodes)
             return self._created()
 
         if data['type'] == 'ORGANIZE_SEASON_FOLDERS':
@@ -143,139 +434,40 @@ class SeriesOperationHandler(BaseRequestHandler):
             Plex struggles with multi-season anime in flat directories.
             Organizing into season subdirs fixes Plex detection issues.
             """
-            import os
-            import shutil
-
-            from medusa import helpers
-            from medusa.post_processor import PostProcessor
-
             try:
                 series.validate_location  # @UnusedVariable
             except ShowDirectoryNotFoundException:
                 return self._bad_request("Can't organize season folders when the show dir is missing.")
 
-            # Enable season folders if not already set
-            if not series.season_folders:
-                series.season_folders = True
-                series.save_to_db()
-                log.info('Enabled season folders for {series}', {'series': series.name})
+            if not os.path.isdir(series.location):
+                return self._bad_request("Can't organize season folders when the show dir is missing.")
 
-            show_dir = series.location
-            main_db_con = db.DBConnection()
+            try:
+                result = organize_season_folders(series)
+            except OrganizeConflictError as error:
+                return self.api_response(409, data={
+                    'error': error.message,
+                    'seasonFoldersEnabled': bool(series.season_folders),
+                    'moved': [],
+                    'errors': error.errors,
+                    'unmappedLeftovers': error.unmapped_leftovers,
+                    'metadataErrors': [],
+                })
+            except OrganizeExecutionError as error:
+                return self.api_response(500, data={
+                    'error': error.message,
+                    'seasonFoldersEnabled': bool(series.season_folders),
+                    'moved': [],
+                    'errors': error.errors,
+                    'unmappedLeftovers': error.unmapped_leftovers,
+                    'metadataErrors': [],
+                })
 
-            # Get all episodes with file locations
-            all_episodes = [ep for ep in series.get_all_episodes(has_location=True) if ep.location]
-
-            # Deduplicate by location (related episodes share the same file).
-            # When multiple episode records point to the same file (common in flat
-            # directories where S2E01 was post-processed as both S01E01 and S02E01),
-            # prefer the higher season number so files land in the correct folder.
-            location_to_ep: dict[str, Episode] = {}
-            for ep_obj in all_episodes:
-                loc = ep_obj.location
-                existing = location_to_ep.get(loc)
-                if existing is None or ep_obj.season > existing.season:
-                    location_to_ep[loc] = ep_obj
-            unique_episodes = list(location_to_ep.values())
-
-            moved: list[dict[str, str]] = []
-            errors: list[dict[str, str]] = []
-
-            for ep_obj in unique_episodes:
-                old_path = ep_obj.location
-                if not os.path.isfile(old_path):
-                    errors.append({
-                        'episode': f's{ep_obj.season:02d}e{ep_obj.episode:02d}',
-                        'error': f'File not found: {old_path}',
-                    })
-                    continue
-
-                # Determine target directory and path
-                season_dir = os.path.join(show_dir, f'Season {ep_obj.season:02d}')
-                filename = os.path.basename(old_path)
-                new_path = os.path.join(season_dir, filename)
-
-                # Already in the right place?
-                if old_path == new_path:
-                    continue
-
-                try:
-                    # Create season directory if needed
-                    helpers.make_dirs(season_dir)
-
-                    # Find related episodes (same location, different season/episode)
-                    related_eps_result = main_db_con.select(
-                        'SELECT season, episode '
-                        'FROM tv_episodes '
-                        'WHERE location = ? '
-                        'AND NOT (season = ? AND episode = ?) '
-                        'AND indexer = ? AND showid = ?',
-                        [old_path, ep_obj.season, ep_obj.episode, series.indexer, series.series_id]
-                    )
-                    related_eps: list[Episode] = []
-                    for rel in related_eps_result:
-                        rel_ep = series.get_episode(rel['season'], rel['episode'])
-                        if rel_ep and rel_ep not in related_eps:
-                            related_eps.append(rel_ep)
-
-                    # Move associated files (subtitles, etc.)
-                    associated_files = PostProcessor(old_path).list_associated_files(
-                        old_path, subfolders=True
-                    )
-                    for assoc_file in associated_files:
-                        assoc_filename = os.path.basename(assoc_file)
-                        assoc_new_path = os.path.join(season_dir, assoc_filename)
-                        if assoc_file != assoc_new_path and os.path.isfile(assoc_file):
-                            helpers.make_dirs(season_dir)
-                            shutil.move(assoc_file, assoc_new_path)
-                            log.debug(
-                                'Moved associated file {old} -> {new}',
-                                {'old': assoc_file, 'new': assoc_new_path}
-                            )
-
-                    # Move the main episode file
-                    shutil.move(old_path, new_path)
-                    log.info(
-                        'Organized {ep} {old} -> {new}',
-                        {'ep': ep_obj.pretty_name(), 'old': old_path, 'new': new_path}
-                    )
-
-                    # Update location for this episode and related episodes in DB
-                    ep_obj.location = new_path
-                    for rel_ep in related_eps:
-                        rel_ep.location = new_path
-
-                    # Save all updated locations to DB
-                    sql_l = [ep_obj.get_sql()]
-                    for rel_ep in related_eps:
-                        sql_l.append(rel_ep.get_sql())
-                    main_db_con.mass_action(sql_l)
-
-                    moved.append({
-                        'episode': f's{ep_obj.season:02d}e{ep_obj.episode:02d}',
-                        'from': old_path,
-                        'to': new_path,
-                    })
-
-                except (OSError, IOError) as error:
-                    log.error(
-                        'Failed to move {old} -> {new}: {error!r}',
-                        {'old': old_path, 'new': new_path, 'error': error}
-                    )
-                    errors.append({
-                        'episode': f's{ep_obj.season:02d}e{ep_obj.episode:02d}',
-                        'error': str(error),
-                    })
-
-            # Push WebSocket update
+            # Push WebSocket update only after disk and DB changes are committed
             msg = ws.Message('showUpdated', series.to_json(detailed=False))
             msg.push()
 
-            return self._ok(data={
-                'seasonFoldersEnabled': True,
-                'moved': moved,
-                'errors': errors,
-            })
+            return self._ok(data=result)
 
         # This might also be moved to /notifications/kodi/update?showslug=..
         if data['type'] == 'UPDATE_KODI':

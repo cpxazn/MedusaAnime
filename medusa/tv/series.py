@@ -33,7 +33,7 @@ from medusa import (
     post_processor,
     ui,
 )
-from medusa.black_and_white_list import BlackAndWhiteList
+from medusa.black_and_white_list import BlackAndWhiteList, _UNSET
 from medusa.common import (
     ARCHIVED,
     DOWNLOADED,
@@ -811,6 +811,93 @@ class Series(TV):
         :param group_names: A list of whitelist release group names.
         """
         self.release_groups.set_white_keywords(short_group_names(group_names))
+
+    @staticmethod
+    def validate_release_policy(blacklist=_UNSET, whitelist=_UNSET,
+                                fallback_groups=_UNSET, fallback_days=_UNSET):
+        """Validate release policy fields without touching the database.
+
+        Empty lists are valid and mean "deliberately clear".
+
+        :return: mapping of the provided fields to their normalized values
+            (keyword lists stripped, fallback_days as int)
+        :raises ValueError: if any provided field holds an invalid value
+        """
+        validated = {}
+        for name, values in (('blacklist', blacklist), ('whitelist', whitelist),
+                             ('fallback_groups', fallback_groups)):
+            if values is _UNSET:
+                continue
+            if isinstance(values, bool) or not isinstance(values, (list, tuple)):
+                raise ValueError(f'{name} must be a list of strings')
+            cleaned = []
+            for value in values:
+                if not isinstance(value, string_types):
+                    raise ValueError(f'{name} must only contain strings')
+                value = value.strip()
+                if not value:
+                    raise ValueError(f'{name} must not contain empty keywords')
+                cleaned.append(value)
+            validated[name] = cleaned
+        if fallback_days is not _UNSET:
+            if isinstance(fallback_days, bool) or not isinstance(fallback_days, int):
+                raise ValueError('fallback_days must be an integer')
+            if fallback_days < 0:
+                raise ValueError('fallback_days must be zero or greater')
+            validated['fallback_days'] = int(fallback_days)
+        return validated
+
+    def update_release_policy(self, blacklist=_UNSET, whitelist=_UNSET,
+                              fallback_groups=_UNSET, fallback_days=_UNSET):
+        """Atomically replace the release policy of this series.
+
+        Validates all inputs first, resolves AniDB short group names before any
+        write, then commits the blacklist, whitelist and tv_shows fallback column
+        updates in ONE SQLite transaction. The in-memory state (release_groups
+        lists, anime_release_group_fallback_groups/days) is only updated after
+        the transaction commits; on any failure both DB and memory keep the old
+        policy.
+
+        :raises ValueError: if a provided field holds an invalid value (no DB work done)
+        """
+        validated = self.validate_release_policy(blacklist=blacklist, whitelist=whitelist,
+                                                 fallback_groups=fallback_groups,
+                                                 fallback_days=fallback_days)
+
+        # Resolve group names before any database write.
+        if 'blacklist' in validated:
+            validated['blacklist'] = short_group_names(validated['blacklist'])
+        if 'whitelist' in validated:
+            validated['whitelist'] = short_group_names(validated['whitelist'])
+
+        extra_queries = []
+        set_clauses = []
+        args = []
+        if 'fallback_groups' in validated:
+            set_clauses.append('anime_release_group_fallback_groups = ?')
+            args.append(json.dumps(validated['fallback_groups']))
+        if 'fallback_days' in validated:
+            set_clauses.append('anime_release_group_fallback_days = ?')
+            args.append(validated['fallback_days'])
+        if set_clauses:
+            extra_queries.append((
+                'UPDATE [tv_shows] SET {fields} WHERE indexer = ? AND indexer_id = ?'.format(
+                    fields=', '.join(set_clauses)),
+                args + [self.indexer, self.series_id]
+            ))
+
+        self.release_groups.replace_keywords(blacklist=validated.get('blacklist', _UNSET),
+                                             whitelist=validated.get('whitelist', _UNSET),
+                                             extra_queries=extra_queries)
+
+        # Only update memory after the transaction committed cleanly. save_to_db()
+        # re-writes the same values from memory, so the two paths stay consistent.
+        if 'fallback_groups' in validated:
+            self.anime_release_group_fallback_groups = list(validated['fallback_groups'])
+        if 'fallback_days' in validated:
+            self.anime_release_group_fallback_days = validated['fallback_days']
+
+        return validated
 
     @staticmethod
     def normalize_status(status):
@@ -2774,7 +2861,7 @@ class Series(TV):
         main_db_con = db.DBConnection()
         sql_results = main_db_con.select(
             'SELECT '
-            '  status, quality, '
+            '  status, quality, location, '
             '  manually_searched '
             'FROM '
             '  tv_episodes '
@@ -2799,6 +2886,8 @@ class Series(TV):
         cur_status, cur_quality = int(sql_results[0]['status'] or UNSET), int(sql_results[0]['quality'] or Quality.NA)
         ep_status_text = statusStrings[cur_status]
         manually_searched = sql_results[0]['manually_searched']
+        if Quality.frozen(cur_status, sql_results[0]['location']):
+            return False
 
         # if it's one of these then we want it as long as it's in our allowed initial qualities
         if cur_status == WANTED:
@@ -2848,6 +2937,9 @@ class Series(TV):
                               search_type=search_type)
             for episode in episodes
         ]
+
+        if app.FREEZE_DOWNLOADED and not all(wanted_episodes):
+            return False
 
         if all(wanted_episodes):
             log.info('Episodes {eps} of season {sea} are needed with this quality for {show}',
@@ -3009,6 +3101,8 @@ class Series(TV):
             )
             ep_obj = self.get_episode(episode['season'], episode['episode'])
 
+            if Quality.frozen(ep_obj.status, ep_obj.location):
+                continue
             if ep_obj.season not in wanted:
                 wanted[ep_obj.season] = [ep_obj]
             else:

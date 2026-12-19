@@ -7,13 +7,14 @@ import os
 import re
 
 from medusa import app
-from medusa.common import statusStrings
 from medusa.clients.anime import AnimeSeries
 from medusa.clients.livechart import LiveChartClient
 from medusa.clients.myanimelist import MyAnimeListClient
+from medusa.common import statusStrings
 from medusa.helpers.anime_matcher import (
     AnimeMatcher,
     anime_titles,
+    external_id_conflicts,
     find_owned_tvdb_series,
     find_similar_anime,
     mapped_tvdb_id,
@@ -23,9 +24,13 @@ from medusa.helpers.anime_matcher import (
 from medusa.indexers.api import indexerApi
 from medusa.indexers.config import INDEXER_TVDBV2
 from medusa.logger.adapters.style import BraceAdapter
-from medusa.queues.show_queue import QueueItemAdd
+from medusa.queues.show_queue import (
+    DuplicateAddShowException,
+    QueueItemAdd,
+    ShowAlreadyExistsException,
+    ShowQueue,
+)
 from medusa.server.api.v2.base import BaseRequestHandler
-from medusa.tv.series import Series
 
 from tornado.escape import json_decode
 
@@ -33,10 +38,35 @@ log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
 
 
+class TvdbCandidateList(list):
+    """TVDB fallback candidates carrying their search-completeness evidence.
+
+    The attached 'evidence' dict records whether every title search completed:
+    'init_failed' / 'init_error' for the TVDB API, plus 'searched_titles' and
+    per-title 'failed_titles'. Candidates gathered alongside a failed search are
+    partial evidence and must never auto-resolve or justify title-only identity
+    inference. Plain lists (e.g. test doubles) count as complete evidence.
+    """
+
+    def __init__(self, candidates=(), evidence=None):
+        super().__init__(candidates)
+        self.evidence = evidence or {}
+
+
+def _tvdb_lookup_incomplete(evidence):
+    """Return whether TVDB fallback evidence is partial or failed."""
+    if not evidence:
+        return False
+    return bool(evidence.get('init_failed') or evidence.get('failed_titles'))
+
+
 class AnimeHandler(BaseRequestHandler):
     """Request handler for anime lookup from external sources."""
 
     SEASONAL_SORT_OPTIONS = ('anime_num_list_users', 'anime_score')
+
+    #: Boolean request flags accepted on the add endpoints (body-only, strict JSON booleans)
+    BOOLEAN_FLAGS = ('dry_run', 'verify')
 
     #: resource name
     name = 'anime'
@@ -78,14 +108,17 @@ class AnimeHandler(BaseRequestHandler):
                 return self._bad_request('Invalid source. Use: livechart, myanimelist')
 
             try:
-                results = client.search(query, include_details=include_details or bool(fields), limit=limit)
+                include_details = include_details or bool(fields)
+                if source == 'myanimelist':
+                    # MAL has no total count; collect the catalog before sorting and slicing locally.
+                    results = client.search(query, include_details=include_details, prefer_api=True)
+                else:
+                    results = client.search(query, include_details=include_details, limit=limit)
             except Exception as error:
                 log.warning('Search failed: {error}', error=error)
                 return self._internal_server_error(str(error))
 
-            # Add match info for each result
-            data = []
-            for anime in results:
+            def serialize(anime):
                 show = match_anime_to_show(anime)
                 anime_data = self._anime_to_json(anime)
                 anime_data['matched'] = show is not None
@@ -94,9 +127,16 @@ class AnimeHandler(BaseRequestHandler):
                         'slug': show.identifier.slug,
                         'title': show.title,
                     }
-                data.append(self._project_fields(anime_data, fields))
+                return self._project_fields(anime_data, fields)
 
-            return self._paginate(data, sort='-year' if not fields or 'year' in fields else None)
+            if source == 'myanimelist':
+                # Stable year sort preserves MAL relevance for ties, regardless of projection.
+                return self._paginate(results, sort='-year', serialize=serialize, sort_keys={
+                    'year': lambda anime: anime.year or 0,
+                    'animeId': lambda anime: anime.anime_id,
+                })
+            return self._paginate([serialize(anime) for anime in results],
+                                  sort='-year' if not fields or 'year' in fields else None)
 
         elif identifier == 'seasonal':
             # Get seasonal anime
@@ -135,33 +175,38 @@ class AnimeHandler(BaseRequestHandler):
                 log.warning('Seasonal fetch failed: {error}', error=error)
                 return self._internal_server_error(str(error))
 
-            data = []
-            for anime in results:
-                anime_data = self._anime_to_json(anime)
-                if filtered_response:
-                    show = match_anime_to_show(anime)
-                    anime_data['matched'] = show is not None
+            if not filtered_response:
+                return self._paginate([self._anime_to_json(anime) for anime in results])
+
+            candidates = self._filter_seasonal(
+                results, anime_types=anime_types, min_num_list_users=min_num_list_users,
+                include_genres=include_genres, exclude_genres=exclude_genres,
+                first_season_only=first_season_only,
+            )
+            matcher = AnimeMatcher()
+            include_match = not fields or 'matched' in fields or 'match' in fields
+            if matched is None:
+                rows = [(anime, None) for anime in candidates]
+            else:
+                # Ownership changes the total, so resolve all surviving candidates once.
+                rows = []
+                for anime in candidates:
+                    show = matcher.match_anime_to_show(anime)
+                    if (show is not None) == matched:
+                        rows.append((anime, show))
+
+            def serialize(row):
+                anime, show = row
+                data = self._anime_to_json(anime)
+                if include_match:
+                    if matched is None:
+                        show = matcher.match_anime_to_show(anime)
+                    data['matched'] = show is not None
                     if show:
-                        anime_data['match'] = {
-                            'slug': show.identifier.slug,
-                            'title': show.title,
-                        }
-                data.append(anime_data)
+                        data['match'] = {'slug': show.identifier.slug, 'title': show.title}
+                return self._project_fields(data, fields)
 
-            if filtered_response:
-                data = self._filter_seasonal(
-                    data,
-                    anime_types=anime_types,
-                    min_num_list_users=min_num_list_users,
-                    include_genres=include_genres,
-                    exclude_genres=exclude_genres,
-                    matched=matched,
-                    first_season_only=first_season_only,
-                )
-                data = [self._project_fields(anime, fields) for anime in data]
-                return self._paginated_object(data)
-
-            return self._paginate(data)
+            return self._paginated_object(rows, serialize)
 
         elif identifier == 'upcoming':
             # Get upcoming anime
@@ -235,7 +280,7 @@ class AnimeHandler(BaseRequestHandler):
 
             # Find similar shows
             similar = find_similar_anime(anime, limit=limit)
-            
+
             data = {
                 'anime': self._anime_to_json(anime),
                 'matches': [
@@ -256,32 +301,48 @@ class AnimeHandler(BaseRequestHandler):
     def post(self, identifier, path_param=None):
         """Add anime to Medusa library.
 
+        Boolean flags ('dry_run', 'verify') are only accepted as JSON
+        booleans in the request body; anything else is rejected before any
+        queue admission. Single add always executes: use bulk-add with a
+        top-level boolean dry_run to preview without enqueuing.
+
         Args:
             identifier: Should be 'add' to add an anime
         """
         if identifier not in ('add', 'bulk-add'):
             return self._bad_request('Invalid identifier. Use: add, bulk-add')
 
-        data = json_decode(self.request.body)
-        if not data:
-            return self._bad_request('Request body is required')
+        try:
+            data = json_decode(self.request.body)
+        except ValueError:
+            return self._bad_request('Invalid JSON request body')
+        if not isinstance(data, dict) or not data:
+            return self._bad_request('A non-empty JSON object is required')
+
+        flags = {}
+        for key in self.BOOLEAN_FLAGS:
+            if key in self.request.query_arguments or not isinstance(data.get(key, False), bool):
+                return self._bad_request('"{0}" must be supplied as a boolean in the request body'.format(key))
+            flags[key] = data.get(key, False)
 
         if identifier == 'bulk-add':
-            return self._bulk_add(data)
+            return self._bulk_add(data, **flags)
+
+        if flags['dry_run']:
+            return self._bad_request('Preview is not supported on single add. '
+                                     'Use bulk-add with a top-level boolean dry_run to validate without queueing.')
 
         result = self._add_anime_item(data)
         if result['outcome'] == 'already_queued':
-            return self._accepted(data=self._clean_bulk_result(result))
+            return self._accepted(data=result.get('queueItem') or self._clean_bulk_result(result))
         if result['success']:
             return self._created(data=result.get('queueItem'))
         return self.api_response(result['status'], data=self._clean_bulk_result(result))
 
-    def _bulk_add(self, data):
+    def _bulk_add(self, data, dry_run=False, verify=False):
         """Add or validate multiple anime items, returning per-item results."""
         defaults = data.get('defaults') or {}
         items = data.get('items') or []
-        dry_run = self._parse_boolean(data.get('dry_run', False))
-        verify = self._parse_boolean(data.get('verify', False))
         version = data.get('identity_version', 1)
 
         if type(version) is not int or version != 1:
@@ -290,6 +351,10 @@ class AnimeHandler(BaseRequestHandler):
             return self._bad_request('defaults must be an object')
         if not isinstance(items, list) or not items:
             return self._bad_request('items must be a non-empty list')
+        strays = [key for key in self.BOOLEAN_FLAGS if key in defaults]
+        if strays:
+            return self._bad_request('{0} must be supplied at the top level of the bulk-add request, '
+                                     'not in defaults'.format(', '.join(repr(key) for key in strays)))
 
         results = []
         for item in items:
@@ -301,6 +366,19 @@ class AnimeHandler(BaseRequestHandler):
                     'outcome': 'invalid',
                     'matched': False,
                     'error': 'Bulk add item must be an object.',
+                })
+                continue
+
+            strays = [key for key in self.BOOLEAN_FLAGS if key in item]
+            if strays:
+                results.append({
+                    'animeId': item.get('anime_id'),
+                    'success': False,
+                    'action': 'invalid',
+                    'outcome': 'invalid',
+                    'matched': False,
+                    'error': '{0} is only supported at the top level of the bulk-add request, '
+                             'not per item'.format(', '.join(repr(key) for key in strays)),
                 })
                 continue
 
@@ -374,9 +452,38 @@ class AnimeHandler(BaseRequestHandler):
         result['animeId'] = anime_obj.anime_id
         result['displayTitle'] = anime_obj.display_title
 
+        conflicting_ids = external_id_conflicts(anime_obj)
+        if conflicting_ids:
+            # Conflicting trusted cross-references need review, never auto-add.
+            result['conflictingExternalIds'] = list(conflicting_ids)
+            return self._item_error(result, 'Source page links conflicting external cross-reference IDs.',
+                                    action='needs_review', status=422)
+
         tvdb_id = mapped_tvdb_id(anime_obj)
         if not tvdb_id:
             tvdb_candidates = self._search_tvdb_candidates(anime_obj)
+            lookup_evidence = getattr(tvdb_candidates, 'evidence', {})
+            if _tvdb_lookup_incomplete(lookup_evidence):
+                # Partial fallback evidence is never conclusive: a lone surviving
+                # candidate must not auto-win and silence must not fall through to
+                # title-only ownership. Route to review/retry without queue admission.
+                result['tvdbLookup'] = {
+                    'initFailed': bool(lookup_evidence.get('init_failed')),
+                    'initError': lookup_evidence.get('init_error'),
+                    'searchedTitles': list(lookup_evidence.get('searched_titles') or ()),
+                    'failedTitles': dict(lookup_evidence.get('failed_titles') or {}),
+                }
+                if tvdb_candidates:
+                    result['candidates'] = list(tvdb_candidates)
+                if lookup_evidence.get('init_failed'):
+                    reason = 'TVDB indexer initialization failed: {0}'.format(lookup_evidence.get('init_error'))
+                else:
+                    failed = ', '.join(sorted(lookup_evidence.get('failed_titles') or ()))
+                    reason = 'TVDB searches failed for titles: {0}'.format(failed)
+                return self._item_error(result,
+                                        'TVDB fallback lookup incomplete ({0}). '
+                                        'Retry the add or supply an authoritative TVDB ID.'.format(reason),
+                                        action='needs_review', status=422)
             if len(tvdb_candidates) > 1:
                 result['candidates'] = tvdb_candidates
                 return self._item_error(result, 'Multiple TVDB series match this anime.', action='needs_review', status=422)
@@ -388,7 +495,7 @@ class AnimeHandler(BaseRequestHandler):
             result['tvdbId'] = tvdb_id
             existing_show = find_owned_tvdb_series(tvdb_id)
         else:
-            exact = AnimeMatcher.exact_title_matches(anime_obj)
+            exact = AnimeMatcher().exact_title_matches(anime_obj)
             existing_show = exact[0] if len(exact) == 1 else None
             if len(exact) > 1:
                 result['candidates'] = [self._library_candidate(show) for show in exact]
@@ -449,30 +556,101 @@ class AnimeHandler(BaseRequestHandler):
         options['anime_release_group_last_switch'] = None
 
         queue = app.show_queue_scheduler.action if app.show_queue_scheduler else None
-        if queue and self._is_tvdb_add_pending(queue, tvdb_id):
+        is_reservable_queue = isinstance(queue, ShowQueue)
+
+        if queue is not None and not is_reservable_queue and self._is_tvdb_add_pending(queue, tvdb_id):
             result.update({'success': True, 'action': 'already_queued', 'outcome': 'already_queued', 'status': 202,
                            'message': 'An add for this TVDB series is already pending.'})
             return result
 
-        result.update({
-            'success': True,
-            'action': 'would_add' if dry_run else 'added',
-            'outcome': 'ready_to_add' if dry_run else 'queued',
-            'status': 200 if dry_run else 201,
-            'matched': False,
-            'message': 'Dry-run validation passed.' if dry_run else 'Anime queued for add.',
-        })
-
         if dry_run:
+            if is_reservable_queue:
+                try:
+                    pending = queue.check_add_show(INDEXER_TVDBV2, tvdb_id, show_dir, **options)
+                except ShowAlreadyExistsException as error:
+                    existing = error.show or find_owned_tvdb_series(tvdb_id)
+                    if existing:
+                        result.update({'matched': True, 'match': self._library_candidate(existing)})
+                        title = getattr(existing, 'title', None) or getattr(existing, 'name', '')
+                        return self._item_error(
+                            result,
+                            f'Anime already exists in library: {title}',
+                            action='already_exists', status=409)
+                    return self._item_error(
+                        result, str(error), action='already_exists', outcome='error', status=409)
+                except DuplicateAddShowException as error:
+                    if error.queue_item is not None:
+                        result['queueItem'] = error.queue_item.to_json
+                    return self._item_error(result, str(error), action='conflict', outcome='error', status=409)
+                if pending is not None:
+                    result.update({
+                        'success': True,
+                        'action': 'already_queued',
+                        'outcome': 'already_queued',
+                        'status': 202,
+                        'queueItem': pending.to_json,
+                        'message': 'An add for this TVDB series is already pending.',
+                    })
+                    return result
+
+            result.update({
+                'success': True,
+                'action': 'would_add',
+                'outcome': 'ready_to_add',
+                'status': 200,
+                'matched': False,
+                'message': 'Dry-run validation passed.',
+            })
             return result
 
+        result.update({
+            'success': True,
+            'action': 'added',
+            'outcome': 'queued',
+            'status': 201,
+            'matched': False,
+            'message': 'Anime queued for add.',
+        })
+
+        if queue is None:
+            return self._item_error(result, 'Show queue is unavailable', action='error', status=500)
+
         try:
-            queue_item_obj = queue.addShow(INDEXER_TVDBV2, tvdb_id, show_dir, **options)
+            if is_reservable_queue:
+                queue_item_obj, created = queue.reserve_add_show(
+                    INDEXER_TVDBV2, tvdb_id, show_dir, **options
+                )
+            else:
+                queue_item_obj = queue.addShow(INDEXER_TVDBV2, tvdb_id, show_dir, **options)
+                created = True
+        except ShowAlreadyExistsException as error:
+            existing = error.show or find_owned_tvdb_series(tvdb_id)
+            if existing:
+                result.update({'matched': True, 'match': self._library_candidate(existing)})
+                title = getattr(existing, 'title', None) or getattr(existing, 'name', '')
+                return self._item_error(
+                    result,
+                    f'Anime already exists in library: {title}',
+                    action='already_exists', status=409)
+            return self._item_error(
+                result, str(error), action='already_exists', outcome='error', status=409)
+        except DuplicateAddShowException as error:
+            if error.queue_item is not None:
+                result['queueItem'] = error.queue_item.to_json
+            return self._item_error(result, str(error), action='conflict', outcome='error', status=409)
         except Exception as error:
             log.warning('Failed to add anime to queue: {error}', error=error)
             return self._item_error(result, str(error), action='error', status=500)
 
         result['queueItem'] = queue_item_obj.to_json
+        if not created:
+            result.update({
+                'action': 'already_queued',
+                'outcome': 'already_queued',
+                'status': 202,
+                'message': 'An add for this TVDB series is already pending.',
+            })
+            return result
         if verify:
             owned = find_owned_tvdb_series(tvdb_id)
             if owned:
@@ -481,10 +659,15 @@ class AnimeHandler(BaseRequestHandler):
 
     @staticmethod
     def _library_candidate(show):
-        return {'slug': show.identifier.slug, 'title': show.title}
+        return {
+            'slug': show.identifier.slug,
+            'title': getattr(show, 'title', None) or getattr(show, 'name', ''),
+        }
 
     @staticmethod
     def _is_tvdb_add_pending(queue, tvdb_id):
+        if isinstance(queue, ShowQueue):
+            return queue.find_pending_add(INDEXER_TVDBV2, tvdb_id) is not None
         return any(isinstance(item, QueueItemAdd) and item.indexer == INDEXER_TVDBV2
                    and item.indexer_id == tvdb_id for item in (*queue.queue, queue.current_item))
 
@@ -499,12 +682,12 @@ class AnimeHandler(BaseRequestHandler):
             return False
 
     @staticmethod
-    def _item_error(result, error, action='invalid', status=400):
+    def _item_error(result, error, action='invalid', status=400, outcome=None):
         """Update a per-item result with an error."""
         result.update({
             'success': False,
             'action': action,
-            'outcome': action,
+            'outcome': outcome or action,
             'status': status,
             'error': error,
         })
@@ -540,16 +723,29 @@ class AnimeHandler(BaseRequestHandler):
         return None
 
     def _search_tvdb_candidates(self, anime: AnimeSeries):
-        """Return distinct TVDB IDs with an exact title or alias and compatible year."""
+        """Return distinct TVDB IDs with an exact title or alias and compatible year.
+
+        The result carries completeness evidence so callers can tell a genuinely
+        empty complete search from a lookup that was cut short by an initializer
+        or per-title failure.
+        """
+        evidence = {
+            'init_failed': False,
+            'init_error': None,
+            'searched_titles': [],
+            'failed_titles': {},
+        }
         titles = {title_tokens(title): title for title in anime_titles(anime) if title_tokens(title)}
         if not titles:
-            return []
+            return TvdbCandidateList(evidence=evidence)
         try:
             tvdb_api = indexerApi(INDEXER_TVDBV2)
             tvdb = tvdb_api.indexer(**tvdb_api.api_params)
         except Exception as error:
             log.warning('Unable to initialize TVDB search for {title}: {error}', title=anime.display_title, error=error)
-            return []
+            evidence['init_failed'] = True
+            evidence['init_error'] = str(error)
+            return TvdbCandidateList(evidence=evidence)
 
         candidates = {}
         for title in titles.values():
@@ -557,7 +753,9 @@ class AnimeHandler(BaseRequestHandler):
                 results = tvdb.search(title) or []
             except Exception as error:
                 log.debug('TVDB search failed for {title}: {error}', title=title, error=error)
+                evidence['failed_titles'][title] = str(error)
                 continue
+            evidence['searched_titles'].append(title)
             for result in results:
                 name = result.get('seriesname')
                 names = [name, *(result.get('aliases') or '').split('|')]
@@ -572,14 +770,14 @@ class AnimeHandler(BaseRequestHandler):
                     continue
                 if tvdb_id > 0:
                     candidates[tvdb_id] = {'tvdbId': tvdb_id, 'title': name, 'year': year or None}
-        return list(candidates.values())
+        return TvdbCandidateList(candidates.values(), evidence=evidence)
 
     def _get_client(self, source: str):
         """Get the appropriate anime client.
-        
+
         Args:
             source: Source identifier
-            
+
         Returns:
             Anime client instance or None
         """
@@ -588,7 +786,7 @@ class AnimeHandler(BaseRequestHandler):
             return client_class()
         return None
 
-    def _paginated_object(self, data):
+    def _paginated_object(self, data, serialize):
         """Return object-shaped pagination metadata for filtered seasonal responses."""
         page = self._get_page()
         limit = self._get_limit()
@@ -597,7 +795,7 @@ class AnimeHandler(BaseRequestHandler):
         end = start + limit
 
         return self._ok(data={
-            'items': data[start:end],
+            'items': [serialize(row) for row in data[start:end]],
             'page': page,
             'limit': limit,
             'total': total,
@@ -606,29 +804,27 @@ class AnimeHandler(BaseRequestHandler):
 
     @classmethod
     def _filter_seasonal(cls, data, anime_types=None, min_num_list_users=None, include_genres=None,
-                         exclude_genres=None, matched=None, first_season_only=False):
-        """Filter seasonal anime response dictionaries before pagination."""
+                         exclude_genres=None, first_season_only=False):
+        """Apply catalog filters before resolving library ownership."""
         anime_types = cls._normalize_filter_values(anime_types)
         include_genres = cls._normalize_filter_values(include_genres)
         exclude_genres = cls._normalize_filter_values(exclude_genres)
         filtered = []
 
         for anime in data:
-            if anime_types and cls._normalize_value(anime.get('animeType')) not in anime_types:
+            if anime_types and cls._normalize_value(anime.anime_type) not in anime_types:
                 continue
 
-            num_list_users = anime.get('numListUsers')
+            num_list_users = anime.num_list_users
             if min_num_list_users is not None and (num_list_users is None or num_list_users < min_num_list_users):
                 continue
 
-            genres = cls._normalize_filter_values(anime.get('genres') or [])
-            if include_genres and not include_genres.intersection(genres):
-                continue
-            if exclude_genres and exclude_genres.intersection(genres):
-                continue
-
-            if matched is not None and anime.get('matched') is not matched:
-                continue
+            if include_genres or exclude_genres:
+                genres = cls._normalize_filter_values(anime.genres)
+                if include_genres and not include_genres.intersection(genres):
+                    continue
+                if exclude_genres.intersection(genres):
+                    continue
 
             if first_season_only and cls._is_likely_later_season(anime):
                 continue
@@ -641,10 +837,10 @@ class AnimeHandler(BaseRequestHandler):
     def _is_likely_later_season(cls, anime):
         """Heuristic to exclude sequels and continuations from seasonal results."""
         haystack = ' '.join(filter(None, [
-            anime.get('displayTitle'),
-            anime.get('titleEnglish'),
-            anime.get('titleRomanji'),
-            anime.get('synopsis'),
+            anime.display_title,
+            anime.title_english,
+            anime.title_romanji,
+            anime.synopsis,
         ])).lower()
 
         patterns = (
@@ -688,10 +884,10 @@ class AnimeHandler(BaseRequestHandler):
 
     def _anime_to_json(self, anime: AnimeSeries) -> dict:
         """Convert AnimeSeries to JSON-serializable dict.
-        
+
         Args:
             anime: AnimeSeries object
-            
+
         Returns:
             Dictionary suitable for JSON response
         """
@@ -741,7 +937,7 @@ class AnimeRecommendedHandler(BaseRequestHandler):
 
     def get(self, identifier, path_param=None):
         """Get anime recommendations.
-        
+
         Args:
             identifier: Year (e.g., '2026') or season (e.g., 'spring')
         """

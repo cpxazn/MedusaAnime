@@ -8,6 +8,11 @@ from operator import attrgetter, methodcaller
 from medusa import app, ws
 from medusa.common import IGNORED, SKIPPED, WANTED
 from medusa.logger.adapters.style import BraceAdapter
+from medusa.queues.show_queue import (
+    DuplicateAddShowException,
+    ShowAlreadyExistsException,
+    ShowQueue,
+)
 from medusa.server.api.v2.base import (
     BaseRequestHandler,
     BooleanField,
@@ -122,12 +127,26 @@ class SeriesHandler(BaseRequestHandler):
                 'show_lists': data_options.get('showLists')
             }
 
-            queue_item_obj = app.show_queue_scheduler.action.addShow(
-                identifier.indexer.id, identifier.id, data_options.get('showDir'), **options
-            )
+            queue = app.show_queue_scheduler.action if app.show_queue_scheduler else None
+            if queue is None:
+                return self._internal_server_error('Show queue is unavailable')
+
+            if isinstance(queue, ShowQueue):
+                queue_item_obj, created = queue.reserve_add_show(
+                    identifier.indexer.id, identifier.id, data_options.get('showDir'), **options
+                )
+            else:
+                queue_item_obj = queue.addShow(
+                    identifier.indexer.id, identifier.id, data_options.get('showDir'), **options
+                )
+                created = True
+        except (DuplicateAddShowException, ShowAlreadyExistsException) as error:
+            return self._conflict(str(error))
         except SaveSeriesException as error:
             return self._not_found(error)
 
+        if not created:
+            return self._accepted(data=queue_item_obj.to_json)
         return self._created(data=queue_item_obj.to_json, identifier=identifier.slug)
 
     def patch(self, series_slug, path_param=None):
@@ -150,6 +169,24 @@ class SeriesHandler(BaseRequestHandler):
 
         accepted = {}
         ignored = {}
+        release_policy_fields = {
+            'config.release.blacklist': 'blacklist',
+            'config.release.whitelist': 'whitelist',
+            'config.release.fallbackGroups': 'fallback_groups',
+            'config.release.fallbackDays': 'fallback_days',
+        }
+
+        release_policy = {}
+        for key, value in iter_nested_items(data):
+            if key in release_policy_fields:
+                release_policy[release_policy_fields[key]] = value
+
+        # Validate the release policy up front, before anything is mutated or written.
+        try:
+            series.validate_release_policy(**release_policy)
+        except ValueError as error:
+            return self._bad_request(f'Invalid release policy: {error}')
+
         patches = {
             'config.aliases': ListField(series, 'aliases'),
             'config.defaultEpisodeStatus': StringField(series, 'default_ep_status_name'),
@@ -164,10 +201,6 @@ class SeriesHandler(BaseRequestHandler):
             'config.subtitlesEnabled': BooleanField(series, 'subtitles'),
             'config.release.requiredWords': ListField(series, 'release_required_words'),
             'config.release.ignoredWords': ListField(series, 'release_ignored_words'),
-            'config.release.blacklist': ListField(series, 'blacklist'),
-            'config.release.whitelist': ListField(series, 'whitelist'),
-            'config.release.fallbackGroups': ListField(series, 'anime_release_group_fallback_groups'),
-            'config.release.fallbackDays': IntegerField(series, 'anime_release_group_fallback_days'),
             'config.release.requiredWordsExclude': BooleanField(series, 'release_required_exclude'),
             'config.release.ignoredWordsExclude': BooleanField(series, 'release_ignored_exclude'),
             'language': StringField(series, 'lang'),
@@ -180,15 +213,47 @@ class SeriesHandler(BaseRequestHandler):
             'config.searchTemplates': ListField(series, 'search_templates'),
         }
 
-        for key, value in iter_nested_items(data):
-            patch_field = patches.get(key)
-            if patch_field and patch_field.patch(series, value):
-                set_nested_value(accepted, key, value)
-            else:
-                set_nested_value(ignored, key, value)
+        # Commit blacklist, whitelist and fallback settings in ONE transaction
+        # before mutating non-release attributes on the live series instance.
+        # If release policy resolution or DB commit fails, no non-release edits
+        # leak into app.showList.
+        if release_policy:
+            series.update_release_policy(**release_policy)
+            for key, value in iter_nested_items(data):
+                if key in release_policy_fields:
+                    set_nested_value(accepted, key, value)
 
-        # Save patched attributes in db.
-        series.save_to_db()
+        rollback_attrs = (
+            'lang', 'paused', 'quality', 'dvd_order', 'season_folders',
+            'anime', 'scene', 'sports', '_location', 'air_by_date',
+            'subtitles', '_release_required_words', '_release_ignored_words',
+            'release_required_exclude', 'release_ignored_exclude',
+            'default_ep_status', 'airdate_offset', '_show_lists', '_templates',
+        )
+        missing = object()
+        saved_state = {attr: series.__dict__.get(attr, missing) for attr in rollback_attrs}
+        saved_dirty = series.__dict__.get('_TV__dirty', False)
+
+        try:
+            for key, value in iter_nested_items(data):
+                if key in release_policy_fields:
+                    continue
+                patch_field = patches.get(key)
+                if patch_field and patch_field.patch(series, value):
+                    set_nested_value(accepted, key, value)
+                else:
+                    set_nested_value(ignored, key, value)
+
+            # Save patched attributes in db.
+            series.save_to_db()
+        except Exception:
+            for attr, old_value in saved_state.items():
+                if old_value is missing:
+                    series.__dict__.pop(attr, None)
+                else:
+                    series.__dict__[attr] = old_value
+            series.__dict__['_TV__dirty'] = saved_dirty
+            raise
 
         if ignored:
             log.warning('Series patch ignored {items!r}', {'items': ignored})

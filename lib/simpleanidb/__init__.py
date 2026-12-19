@@ -1,6 +1,7 @@
 from __future__ import absolute_import, unicode_literals
 
 import os
+import re
 from os import makedirs, path
 import xml.etree.cElementTree as etree
 import xml.etree.ElementTree as ET
@@ -32,6 +33,24 @@ REQUEST_RANDOM_RECOMMENDATION = 'randomrecommendtion'
 REQUEST_HOT = 'hotanime'
 
 
+_MAX_ID_DIGITS = 9
+_MAX_ID = 10 ** _MAX_ID_DIGITS - 1
+_STABLE_READ_ATTEMPTS = 3
+
+
+def _positive_aid(value):
+    """Return value as a positive ASCII decimal ID, or None when invalid."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 < value <= _MAX_ID else None
+    if isinstance(value, str):
+        if re.fullmatch(r'[0-9]{1,%d}' % _MAX_ID_DIGITS, value):
+            aid = int(value)
+            return aid if aid > 0 else None
+    return None
+
+
 class Anidb(object):
     def __init__(self, session=None, cache_dir=None, auto_download=True, lang=None):  # pylint: disable=too-many-arguments
         self._init_cache(cache_dir)
@@ -40,8 +59,8 @@ class Anidb(object):
         self.session.headers.setdefault('user-agent', 'simpleanidb/{0}.{1}.{2}'.format(*__version__))
 
         self.auto_download = auto_download
-        self._xml_titles = self._xml = None
-        self._xml_list = None
+        self._xml = None
+        self._xml_cache = {}
         self.lang = lang
         if not lang:
             self.lang = 'en'
@@ -66,15 +85,60 @@ class Anidb(object):
 
         return path
 
-    def _load_xml(self, url, force=False):
-        local_file = os.path.join(self._cache_dir, url.split('/')[-1])
-        xml = None
+    def _xml_path(self, url):
+        return os.path.join(self._cache_dir, url.split('/')[-1])
 
+    @staticmethod
+    def _file_signature(local_file):
+        try:
+            stat = os.stat(local_file)
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns)
+
+    def _read_stable(self, local_file):
+        """Parse local_file and return a signature bound to the file that was parsed."""
+        xml = None
+        for attempt in range(_STABLE_READ_ATTEMPTS):
+            before = self._file_signature(local_file)
+            try:
+                xml = self._read_file(local_file)
+            except (OSError, etree.ParseError, ET.ParseError):
+                after = self._file_signature(local_file)
+                if (attempt + 1 < _STABLE_READ_ATTEMPTS
+                        and before is not None and after is not None and before != after):
+                    continue
+                raise
+            after = self._file_signature(local_file)
+            if before is not None and before == after:
+                return before, xml
+        # The file kept changing; never record this parse as matching the current file.
+        return None, xml
+
+    def _get_xml(self, url, attribute, force=False):
+        """Return the parsed XML for url, reloading local replacements without refetching."""
+        local_file = self._xml_path(url)
+        # Publish signature and tree as one record. A delayed caller must never
+        # assign an older tree to a separate shared attribute after a refresh.
+        record = self._xml_cache.get(attribute)
+        signature = self._file_signature(local_file)
+        if not force and record is not None and signature is not None:
+            if record[0] == signature:
+                return record[1]
+            record = self._read_stable(local_file)
+        else:
+            record = self._load_xml_with_signature(url, force=force)
+        self._xml_cache[attribute] = record
+        return record[1]
+
+    def _load_xml_with_signature(self, url, force=False):
+        local_file = self._xml_path(url)
         if self.auto_download:
             self.download_anime_list(local_file, url, force)
-        xml = self._read_file(local_file)
+        return self._read_stable(local_file)
 
-        return xml
+    def _load_xml(self, url, force=False):
+        return self._load_xml_with_signature(url, force=force)[1]
 
     def _init_cache(self, cache_dir, refresh=False):
         if not cache_dir:
@@ -93,31 +157,39 @@ class Anidb(object):
 
     def refresh(self):
         """Refresh the xml_lists."""
-        self._xml_list = self._load_xml(ANIME_LIST_URL, force=True)
-        self._xml_titles = self._load_xml(ANIME_TITLES_URL, force=True)
+        self._get_xml(ANIME_LIST_URL, '_xml_list', force=True)
+        self._get_xml(ANIME_TITLES_URL, '_xml_titles', force=True)
 
     def search(self, term=None, autoload=False, aid=None, tvdbid=None):
         anime_ids = []
 
-        if not self._xml_titles:
-            self._xml_titles = self._load_xml(ANIME_TITLES_URL)
+        xml_titles = self._get_xml(ANIME_TITLES_URL, '_xml_titles')
 
         if term:
-            for anime in self._xml_titles.findall('anime'):
+            for anime in xml_titles.findall('anime'):
                 term = term.lower()
                 for title in anime.findall('title'):
                     if term in title.text.lower():
-                        anime_ids.append((int(anime.get('aid')), anime))
+                        aid = _positive_aid(anime.get('aid'))
+                        if aid is not None:
+                            anime_ids.append((aid, anime))
                         break
 
-        elif aid:
-            anime = self._xml_titles.find(".//anime[@aid='{aid}']".format(aid=aid))
-            anime_ids.append((aid, anime))
+        elif aid is not None:
+            aid = _positive_aid(aid)
+            if aid is not None:
+                anime = xml_titles.find(".//anime[@aid='{aid}']".format(aid=aid))
+                if anime is not None:
+                    anime_ids.append((aid, anime))
 
-        elif tvdbid:
+        elif tvdbid is not None:
             list_aids = self.tvdb_id_to_aid(tvdbid)
-            for aid in list_aids:
-                anime_ids.append((aid, self._xml_titles.find(".//anime[@aid='{aid}']".format(aid=aid))))
+            for list_aid in list_aids:
+                list_aid = _positive_aid(list_aid)
+                if list_aid is not None:
+                    anime = xml_titles.find(".//anime[@aid='{aid}']".format(aid=list_aid))
+                    if anime is not None:
+                        anime_ids.append((list_aid, anime))
 
         return [Anime(self, aid, autoload, xml_node) for aid, xml_node in anime_ids]
 
@@ -127,11 +199,16 @@ class Anidb(object):
         :param aid: The aid in int or string
         :return: One tvdbid as string, or None.
         """
-        if not self._xml_list:
-            self._xml_list = self._load_xml(ANIME_LIST_URL)
+        aid = _positive_aid(aid)
+        if aid is None:
+            return None
 
-        anime = self._xml_list.find(".//anime[@anidbid='{aid}']".format(aid=aid))
-        return anime.attrib.get('tvdbid') if anime else None
+        xml_list = self._get_xml(ANIME_LIST_URL, '_xml_list')
+
+        anime = xml_list.find(".//anime[@anidbid='{aid}']".format(aid=aid))
+        # A childless <anime> element is falsy for the ElementTree truthiness test,
+        # so only an absent lookup result may discard the mapping.
+        return anime.attrib.get('tvdbid') if anime is not None else None
 
     def tvdb_id_to_aid(self, tvdbid):
         """
@@ -139,19 +216,21 @@ class Anidb(object):
         :param tvdbid: The tvdbid in int or string
         :return: A list of matched aid's, as one show on tvdb can be matched to multiple on anidb.info, due to season mappings.
         """
-        if not self._xml_list:
-            self._xml_list = self._load_xml(ANIME_LIST_URL)
+        tvdbid = _positive_aid(tvdbid)
+        if tvdbid is None:
+            return []
 
-        return [anime_xml.get('anidbid') for anime_xml in
-                self._xml_list.findall(".//anime[@tvdbid='{tvdbid}']".
-                                       format(tvdbid=tvdbid))]
+        xml_list = self._get_xml(ANIME_LIST_URL, '_xml_list')
+
+        query = ".//anime[@tvdbid='{tvdbid}']".format(tvdbid=tvdbid)
+        return [anime_xml.get('anidbid') for anime_xml in xml_list.findall(query)]
 
     def anime(self, aid):
         return Anime(self, aid)
 
     def _read_file(self, path):
-        f = open(path, 'rb')
-        return etree.ElementTree(file=f)
+        with open(path, 'rb') as file_handle:
+            return etree.ElementTree(file=file_handle)
 
     def download_anime_list(self, anime_list_path, anidb_archive_url, force=False):
         if not force and os.path.exists(anime_list_path):
@@ -180,7 +259,9 @@ class Anidb(object):
 
         anime_ids = []
         for anime in self._xml.findall('anime'):
-            anime_ids.append((int(anime.get('id')), anime))
+            aid = _positive_aid(anime.get('id'))
+            if aid is not None:
+                anime_ids.append((aid, anime))
 
         return [Anime(self, aid, False, xml_node) for aid, xml_node in anime_ids]
 

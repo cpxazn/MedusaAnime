@@ -8,6 +8,7 @@ import gzip
 import io
 import logging
 import os
+import threading
 import time
 from collections import defaultdict, namedtuple
 from os.path import join
@@ -27,48 +28,79 @@ logger = BraceAdapter(logging.getLogger(__name__))
 logger.logger.addHandler(logging.NullHandler())
 
 exceptions_cache = defaultdict(lambda: defaultdict(set))
+exceptions_cache_lock = threading.RLock()
+exceptions_cache_revision = 0
 VALID_XEM_ORIGINS = {'anidb', 'tvdb', }
 safe_session = MedusaSafeSession()
 
 TitleException = namedtuple('TitleException', 'title, season, indexer, series_id, custom')
 
 
-def refresh_exceptions_cache(series_obj=None):
-    """
-    Query the db for show exceptions and update the exceptions_cache.
+def normalize_season(season):
+    """Normalize a stored or requested season, mapping missing/null/old all-season values to -1."""
+    if season is None:
+        return -1
+    try:
+        season = int(season)
+    except (TypeError, ValueError):
+        return -1
+    return season if season >= 0 else -1
 
-    :param series_obj: Series Object. If passed only exceptions for this show are refreshed.
-    """
-    logger.info('Updating exception_cache and exception_season_cache')
 
-    # Empty the module level variables
-    if not series_obj:
-        exceptions_cache.clear()
-    else:
-        exceptions_cache[(series_obj.indexer, series_obj.series_id)].clear()
+def series_identity(series_obj):
+    """Return an integer (indexer, series_id) tuple for a series-like object."""
+    indexer = getattr(series_obj, 'indexer', None)
+    if hasattr(indexer, 'id'):
+        indexer = indexer.id
+    series_id = getattr(series_obj, 'series_id', None)
+    if series_id is None:
+        series_id = getattr(series_obj, 'id', None)
+    if series_id is None:
+        series_id = getattr(series_obj, 'indexerid', None)
+    return int(indexer), int(series_id)
 
-    main_db_con = db.DBConnection()
-    query = """
-        SELECT indexer, series_id, title, season, custom
-        FROM scene_exceptions
-    """
-    where = []
 
-    if series_obj:
-        query += ' WHERE indexer = ? AND series_id = ?'
-        where += [series_obj.indexer, series_obj.series_id]
+def _season_needs_repair(value):
+    """Return whether a stored season needs canonicalizing to -1."""
+    if value is None:
+        return True
+    try:
+        return int(value) < -1
+    except (TypeError, ValueError):
+        return True
 
-    exceptions = main_db_con.select(query, where) or []
 
-    # Start building up a new exceptions_cache.
+def snapshot_scene_exceptions(series_obj=None):
+    """Return a stable copy of the scene exceptions cache, optionally for one series."""
+    with exceptions_cache_lock:
+        if series_obj is not None:
+            identity = series_identity(series_obj)
+            seasons = exceptions_cache.get(identity) or {}
+            return {identity: {season: set(items) for season, items in seasons.items()}}
+        return {
+            identity: {season: set(items) for season, items in seasons.items()}
+            for identity, seasons in exceptions_cache.items()
+        }
+
+
+def _build_exceptions_cache(exceptions):
+    """Build a replacement exceptions cache from database rows."""
+    replacement = defaultdict(lambda: defaultdict(set))
+
     for exception in exceptions:
-        indexer = int(exception['indexer'])
-        series_id = int(exception['series_id'])
-        season = int(exception['season'])
+        try:
+            indexer = int(exception['indexer'])
+            series_id = int(exception['series_id'])
+        except (TypeError, ValueError):
+            logger.debug('Skipping scene exception with invalid series identity: {exception!r}',
+                         {'exception': exception})
+            continue
+
+        season = normalize_season(exception['season'])
         title = exception['title']
         custom = bool(exception['custom'])
 
-        # To support multiple indexers with same series_id, we have to combine the min a tuple.
+        # To support multiple indexers with same series_id, combine the min a tuple.
         series = (indexer, series_id)
         series_exception = TitleException(
             title=title,
@@ -80,10 +112,79 @@ def refresh_exceptions_cache(series_obj=None):
 
         # exceptions_cache[(1, 12345)][season] =
         # TitleExeption('title', 'season', indexer, series_id)
-        if series_exception not in exceptions_cache[series][season]:
-            exceptions_cache[series][season].add(series_exception)
+        if series_exception not in replacement[series][season]:
+            replacement[series][season].add(series_exception)
 
-    logger.info('Finished processing {x} scene exceptions.', x=len(exceptions))
+    return replacement
+
+
+def refresh_exceptions_cache(series_obj=None):
+    """
+    Query the db for show exceptions and update the exceptions_cache.
+
+    :param series_obj: Series Object. If passed only exceptions for this show are refreshed.
+    """
+    global exceptions_cache_revision
+    logger.info('Updating exception_cache and exception_season_cache')
+
+    with exceptions_cache_lock:
+        main_db_con = db.DBConnection()
+        query = """
+            SELECT indexer, series_id, title, season, custom
+            FROM scene_exceptions
+        """
+        where = []
+        identity = None
+
+        if series_obj:
+            identity = series_identity(series_obj)
+            query += ' WHERE indexer = ? AND series_id = ?'
+            where = list(identity)
+
+        exceptions = main_db_con.select(query, where) or []
+
+        # Build the replacement cache before touching the live cache.
+        replacement = _build_exceptions_cache(exceptions)
+
+        # Repair legacy rows stored with NULL or non-canonical negative seasons.
+        needs_repair = any(
+            _season_needs_repair(
+                exception.get('season') if hasattr(exception, 'get') else exception['season']
+            )
+            for exception in exceptions
+        )
+        if needs_repair:
+            repair = 'UPDATE scene_exceptions SET season = -1 WHERE (season IS NULL OR season < -1)'
+            repair_args = []
+            if identity:
+                repair += ' AND indexer = ? AND series_id = ?'
+                repair_args = list(identity)
+            main_db_con.action(repair, repair_args)
+
+        # Swap only after the query, repair and build have all succeeded.
+        if series_obj:
+            exceptions_cache[identity] = replacement.get(identity, defaultdict(set))
+        else:
+            exceptions_cache.clear()
+            for key, season_exceptions in replacement.items():
+                exceptions_cache[key] = season_exceptions
+
+        exceptions_cache_revision += 1
+        logger.info('Finished processing {x} scene exceptions.', x=len(exceptions))
+
+
+def refresh_series_exceptions_cache(indexer, series_id):
+    """Refresh the exceptions cache for one series identity from the local database."""
+    with exceptions_cache_lock:
+        refresh_exceptions_cache(SimpleSeriesIdentity(indexer, series_id))
+
+
+class SimpleSeriesIdentity(object):
+    """Minimal series identity accepted by refresh_exceptions_cache."""
+
+    def __init__(self, indexer, series_id):
+        self.indexer = indexer
+        self.series_id = series_id
 
 
 def get_last_refresh(ex_list):
@@ -125,14 +226,16 @@ def set_last_refresh(source):
 
 def get_scene_exceptions(series_obj, season=-1):
     """Get scene exceptions from exceptions_cache for a series."""
-    exceptions_list = exceptions_cache[(series_obj.indexer, series_obj.series_id)][season]
+    identity = series_identity(series_obj)
+    with exceptions_cache_lock:
+        exceptions_list = exceptions_cache[identity][season]
 
-    if season != -1 and not exceptions_list:
-        exceptions_list = get_scene_exceptions(series_obj)
+        if season != -1 and not exceptions_list:
+            exceptions_list = get_scene_exceptions(series_obj)
 
-    # Return a set to avoid duplicates and it makes a copy of the list so the
-    # original doesn't get modified
-    return set(exceptions_list)
+        # Return a set to avoid duplicates and it makes a copy of the list so the
+        # original doesn't get modified
+        return set(exceptions_list)
 
 
 def get_season_scene_exceptions(series_obj, season=-1):
@@ -146,11 +249,13 @@ def get_season_scene_exceptions(series_obj, season=-1):
 
     :return: A set of exception names.
     """
-    exceptions_list = exceptions_cache[(series_obj.indexer, series_obj.series_id)][season]
+    identity = series_identity(series_obj)
+    with exceptions_cache_lock:
+        exceptions_list = exceptions_cache[identity][season]
 
-    # Return a set to avoid duplicates and it makes a copy of the list so the
-    # original doesn't get modified
-    return set(exceptions_list)
+        # Return a set to avoid duplicates and it makes a copy of the list so the
+        # original doesn't get modified
+        return set(exceptions_list)
 
 
 def get_season_from_name(series_obj, exception_name):
@@ -166,55 +271,61 @@ def get_season_from_name(series_obj, exception_name):
     if not exception_name:
         return None
 
+    identity = series_identity(series_obj)
     exception_name = exception_name.lower()
-    exceptions_list = exceptions_cache[(series_obj.indexer, series_obj.series_id)]
-    for season, exceptions in exceptions_list.items():
-        # Skip whole series exceptions
-        if season == -1:
-            continue
-        for exception in exceptions:
-            if exception.title and exception.title.lower() == exception_name:
-                return exception.season
+    with exceptions_cache_lock:
+        exceptions_list = exceptions_cache[identity]
+        for season, exceptions in exceptions_list.items():
+            # Skip whole series exceptions
+            if season == -1:
+                continue
+            for exception in exceptions:
+                if exception.title and exception.title.lower() == exception_name:
+                    return exception.season
 
 
 def get_all_scene_exceptions(series_obj):
     """
-    Get all scene exceptions for a show object using indexer and series_id.
+    Get a stable snapshot of all scene exceptions for a show object.
 
     :param series_obj: series object.
     :return: dict of exceptions (e.g. exceptions_cache[season][exception_name])
     """
-    return exceptions_cache.get((series_obj.indexer, series_obj.series_id), defaultdict(set))
+    identity = series_identity(series_obj)
+    with exceptions_cache_lock:
+        seasons = exceptions_cache.get(identity, {})
+        return defaultdict(set, {season: set(exceptions) for season, exceptions in seasons.items()})
 
 
 def get_scene_exception_by_name(series_name):
     """Get the season of a scene exception."""
-    # Flatten the exceptions_cache.
-    scene_exceptions = []
-    for exception_set in list(exceptions_cache.values()):
-        for title_exception in list(exception_set.values()):
-            scene_exceptions += title_exception
+    with exceptions_cache_lock:
+        # Flatten the exceptions_cache.
+        scene_exceptions = []
+        for exception_set in list(exceptions_cache.values()):
+            for title_exception in list(exception_set.values()):
+                scene_exceptions += title_exception
 
-    # First attempt exact match.
-    for title_exception in scene_exceptions:
-        if series_name == title_exception.title:
-            return title_exception
+        # First attempt exact match.
+        for title_exception in scene_exceptions:
+            if series_name == title_exception.title:
+                return title_exception
 
-    # Let's try out some sanitized names.
-    for title_exception in scene_exceptions:
-        sanitized_name = sanitize_scene_name(title_exception.title)
-        titles = (
-            title_exception.title.lower(),
-            sanitized_name.lower().replace('.', ' '),
-        )
-
-        if series_name.lower() in titles:
-            logger.debug(
-                'Scene exception lookup got series id {title_exception.series_id} '
-                'from indexer {title_exception.indexer},'
-                ' using that', title_exception=title_exception
+        # Let's try out some sanitized names.
+        for title_exception in scene_exceptions:
+            sanitized_name = sanitize_scene_name(title_exception.title)
+            titles = (
+                title_exception.title.lower(),
+                sanitized_name.lower().replace('.', ' '),
             )
-            return title_exception
+
+            if series_name.lower() in titles:
+                logger.debug(
+                    'Scene exception lookup got series id {title_exception.series_id} '
+                    'from indexer {title_exception.indexer},'
+                    ' using that', title_exception=title_exception
+                )
+                return title_exception
 
 
 def update_scene_exceptions(series_obj, scene_exceptions):
@@ -226,29 +337,37 @@ def update_scene_exceptions(series_obj, scene_exceptions):
     """
     logger.info('Updating scene exceptions...')
 
+    indexer, series_id = series_identity(series_obj)
     main_db_con = db.DBConnection()
 
-    exceptions_cache[(series_obj.indexer, series_obj.series_id)].clear()
-    # Remove exceptions for this show, so removed exceptions also become visible.
-    main_db_con.action(
+    # Apply the delete and inserts in one transaction; refresh the cache only after commit.
+    queries = [[
         'DELETE FROM scene_exceptions '
         'WHERE series_id=? AND indexer=?',
-        [series_obj.series_id, series_obj.indexer]
-    )
+        [series_id, indexer]
+    ]]
+    seen = set()
 
     for exception in scene_exceptions:
         # A change has been made to the scene exception list.
+        title = exception.get('title')
+        season = normalize_season(exception.get('season'))
+        custom = exception.get('custom', 0)
 
         # Prevent adding duplicate scene exceptions.
-        if exception['title'] not in exceptions_cache[(series_obj.indexer, series_obj.series_id)][exception['season']]:
-            # Add to db
-            main_db_con.action(
-                'INSERT INTO scene_exceptions '
-                '(indexer, series_id, title, season, custom) '
-                'VALUES (?,?,?,?,?)',
-                [series_obj.indexer, series_obj.series_id, exception['title'], exception['season'], exception['custom']]
-            )
+        key = (title, season)
+        if key in seen:
+            continue
+        seen.add(key)
 
+        queries.append([
+            'INSERT INTO scene_exceptions '
+            '(indexer, series_id, title, season, custom) '
+            'VALUES (?,?,?,?,?)',
+            [indexer, series_id, title, season, custom]
+        ])
+
+    main_db_con.mass_action(queries, logTransaction=True)
     refresh_exceptions_cache(series_obj)
 
 

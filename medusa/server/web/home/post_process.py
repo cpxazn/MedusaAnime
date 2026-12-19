@@ -90,12 +90,72 @@ class HomePostProcess(Home):
                     proc_type=proc_type,
                     ignore_subs=argToBool(ignore_subs)
                 )
-                app.post_processor_queue_scheduler.action.add_item(queue_item)
+                queue_action = app.post_processor_queue_scheduler.action
+                reserve_item = getattr(type(queue_action), 'reserve_item', None)
+                if callable(reserve_item):
+                    status, active_item, conflicts = queue_action.reserve_item(queue_item)
+                    if status == 'queued':
+                        return json.dumps({
+                            'status': 'success',
+                            'message': 'Post process action queued',
+                            'queueItem': active_item.to_json,
+                        })
+                    if status in ('already_queued', 'already_running'):
+                        return json.dumps({
+                            'status': status,
+                            'message': (
+                                'Post process action already running'
+                                if status == 'already_running' else
+                                'Post process action already queued'
+                            ),
+                            'queueItem': active_item.to_json,
+                        })
+                    self.set_status(409)
+                    conflict_fields = ', '.join(conflicts) or 'unknown'
+                    return json.dumps({
+                        'status': 'conflict',
+                        'message': (
+                            'Conflicting postprocess job {identifier} is already active for path {path!r} '
+                            'and resource {resource!r}; conflicting options: {fields}'
+                        ).format(
+                            identifier=getattr(active_item, 'identifier', None),
+                            path=active_item.path,
+                            resource=active_item.resource_name,
+                            fields=conflict_fields,
+                        ),
+                        'queueItem': active_item.to_json,
+                    })
+
+                try:
+                    existing_item = queue_action.add_item(queue_item)
+                except ValueError as error:
+                    self.set_status(409)
+                    return json.dumps({
+                        'status': 'conflict',
+                        'message': text_type(error),
+                    })
+
+                if isinstance(existing_item, PostProcessQueueItem) and existing_item is not queue_item:
+                    already_running = False
+                    try:
+                        already_running = bool(queue_action.is_running(existing_item))
+                    except Exception:
+                        pass
+                    status = 'already_running' if already_running else 'already_queued'
+                    return json.dumps({
+                        'status': status,
+                        'message': (
+                            'Post process action already running'
+                            if already_running else
+                            'Post process action already queued'
+                        ),
+                        'queueItem': existing_item.to_json,
+                    })
 
                 return json.dumps({
                     'status': 'success',
                     'message': 'Post process action queued',
-                    'queueItem': queue_item.to_json
+                    'queueItem': queue_item.to_json,
                 })
 
             result = app.post_processor_scheduler.action.run(

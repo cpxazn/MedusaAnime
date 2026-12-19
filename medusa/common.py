@@ -29,6 +29,7 @@ from functools import reduce
 
 import knowit
 
+from medusa import app
 from medusa.logger.adapters.style import BraceAdapter
 from medusa.recompiled import tags
 from medusa.search import PROPER_SEARCH
@@ -528,6 +529,23 @@ class Quality(object):
         return rel_type + codec
 
     @staticmethod
+    def frozen(status, location=None):
+        """Reserve pending downloads too; their quality describes the candidate, not the file."""
+        return app.FREEZE_DOWNLOADED and (
+            status in (DOWNLOADED, ARCHIVED, SNATCHED, SNATCHED_PROPER, SNATCHED_BEST)
+            or bool(location and os.path.lexists(location))
+        )
+
+    @staticmethod
+    def first_grab_rank(quality):
+        """Rank eligible releases by resolution, independent of the upgrade mask."""
+        if quality in (Quality.HDTV, Quality.HDWEBDL, Quality.HDBLURAY):
+            return 2
+        if quality in (Quality.FULLHDTV, Quality.FULLHDWEBDL, Quality.FULLHDBLURAY):
+            return 1
+        return 0
+
+    @staticmethod
     def should_search(cur_status, cur_quality, show_obj, manually_searched):
         """Return true if that episodes should be search for a better quality.
 
@@ -549,6 +567,9 @@ class Quality(object):
             return False, 'Status is not allowed: {0}. Skipping episode'.format(statusStrings[cur_status])
 
         # If current status is WANTED, we must always search
+        if Quality.frozen(cur_status):
+            return False, 'Episode already acquired or pending'
+
         if cur_status != WANTED:
             if cur_quality not in allowed_qualities + preferred_qualities:
                 return True, 'Quality is not in Allowed|Preferred. Searching episode'
@@ -585,6 +606,9 @@ class Quality(object):
         :param search_type: The search type, that started this method
         :return: True if the old quality should be replaced with new quality
         """
+        if Quality.frozen(ep_status):
+            return False, 'Episode already acquired or pending'
+
         if not ep_status or ep_status not in (DOWNLOADED, SNATCHED, SNATCHED_PROPER):
             if not force:
                 return False, 'Episode status is not Downloaded, Snatched or Snatched Proper. Ignoring new quality'
@@ -629,6 +653,15 @@ class Quality(object):
     @staticmethod
     def is_higher_quality(current_quality, new_quality, allowed_qualities, preferred_qualities):
         """Check is new quality is better than current quality based on allowed and preferred qualities."""
+        if app.FREEZE_DOWNLOADED:
+            if not Quality.wanted_quality(new_quality, allowed_qualities, preferred_qualities):
+                return False
+            if not Quality.wanted_quality(current_quality, allowed_qualities, preferred_qualities):
+                return True
+            current_rank = Quality.first_grab_rank(current_quality)
+            new_rank = Quality.first_grab_rank(new_quality)
+            if current_rank != new_rank:
+                return new_rank > current_rank
         if new_quality in preferred_qualities:
             if current_quality in preferred_qualities:
                 return new_quality > current_quality

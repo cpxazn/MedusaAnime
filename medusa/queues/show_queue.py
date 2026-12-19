@@ -18,9 +18,10 @@
 from __future__ import unicode_literals
 
 import logging
+import os
 import traceback
 from builtins import object
-from datetime import date
+from datetime import date, datetime
 from json.decoder import JSONDecodeError
 
 from imdbpie.exceptions import ImdbAPIError
@@ -65,6 +66,31 @@ from trakt.errors import TraktException
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
+
+
+class ShowAlreadyExistsException(Exception):
+    """Raised when a requested add targets a show already in the library."""
+
+    def __init__(self, show=None, identifier=None, message=None):
+        self.show = show
+        self.identifier = identifier
+        self.message = message or 'Show already exists in library: {0}'.format(identifier)
+        super(ShowAlreadyExistsException, self).__init__(self.message)
+
+
+class DuplicateAddShowException(Exception):
+    """Raised when a pending or running add conflicts with requested settings."""
+
+    def __init__(self, queue_item=None, identifier=None, message=None,
+                 existing_settings=None, requested_settings=None):
+        self.queue_item = queue_item
+        self.identifier = queue_item.identifier if queue_item is not None else identifier
+        self.existing_settings = existing_settings
+        self.requested_settings = requested_settings
+        self.message = message or (
+            'A different add for {0} is already pending or running.'.format(identifier)
+        )
+        super(DuplicateAddShowException, self).__init__(self.message)
 
 
 class ShowQueueActions(object):
@@ -266,13 +292,105 @@ class ShowQueue(generic_queue.GenericQueue):
 
         return queue_item_obj
 
-    def addShow(self, indexer, indexer_id, show_dir, **options):
+    @staticmethod
+    def _normalize_add_key(indexer, indexer_id):
+        return int(indexer), int(indexer_id)
+
+    @staticmethod
+    def _normalize_path(path):
+        if not path:
+            return None
+        return os.path.normpath(ensure_text(path))
+
+    @classmethod
+    def _add_show_settings(cls, show_dir, options):
+        settings = dict(options)
+        if settings.get('lang') is None:
+            settings['lang'] = app.INDEXER_DEFAULT_LANGUAGE
+        settings['show_dir'] = cls._normalize_path(show_dir)
+        settings['root_dir'] = cls._normalize_path(settings.get('root_dir'))
+        for key in ('blacklist', 'whitelist', 'show_lists', 'anime_release_group_fallback_groups'):
+            if settings.get(key) == []:
+                settings[key] = None
+        quality = settings.get('quality')
+        if isinstance(quality, dict):
+            settings['quality'] = {
+                'allowed': list(quality.get('allowed') or []),
+                'preferred': list(quality.get('preferred') or []),
+            }
+        return settings
+
+    @staticmethod
+    def _settings_equal(first, second):
+        keys = set(first) | set(second)
+        return all(first.get(key) == second.get(key) for key in keys)
+
+    def _active_add_items_locked(self):
+        for item in list(self.queue):
+            if isinstance(item, QueueItemAdd):
+                yield item
+        item = self.current_item
+        if isinstance(item, QueueItemAdd) and (
+                item.is_alive() or (getattr(item, 'start_time', None) is None and item.success is None)):
+            yield item
+
+    def _find_active_add_item_locked(self, key):
+        for item in self._active_add_items_locked():
+            try:
+                item_key = self._normalize_add_key(item.indexer, item.indexer_id)
+            except (TypeError, ValueError):
+                continue
+            if item_key == key:
+                return item
+        return None
+
+    def _check_add_show_locked(self, key, show_dir, options):
+        existing_show = Series.find_by_identifier(SeriesIdentifier.from_id(key[0], key[1]))
+        if existing_show is not None:
+            raise ShowAlreadyExistsException(existing_show, key)
+        existing_item = self._find_active_add_item_locked(key)
+        if existing_item is None:
+            return None
+        requested = self._add_show_settings(show_dir, options)
+        existing = self._add_show_settings(
+            existing_item.show_dir, getattr(existing_item, 'options', {}) or {}
+        )
+        if self._settings_equal(existing, requested):
+            return existing_item
+        raise DuplicateAddShowException(
+            existing_item, key, existing_settings=existing, requested_settings=requested
+        )
+
+    def find_pending_add(self, indexer, indexer_id):
+        """Return an active add queue item for the identity, if any."""
+        key = self._normalize_add_key(indexer, indexer_id)
+        with self.lock:
+            return self._find_active_add_item_locked(key)
+
+    def check_add_show(self, indexer, indexer_id, show_dir, **options):
+        """Inspect reservation state without mutating the queue."""
         if options.get('lang') is None:
             options['lang'] = app.INDEXER_DEFAULT_LANGUAGE
+        key = self._normalize_add_key(indexer, indexer_id)
+        with self.lock:
+            return self._check_add_show_locked(key, show_dir, options)
 
-        queue_item_obj = QueueItemAdd(indexer, indexer_id, show_dir, **options)
-        self.add_item(queue_item_obj)
+    def reserve_add_show(self, indexer, indexer_id, show_dir, **options):
+        """Atomically reserve an add for the identity, reusing compatible jobs."""
+        if options.get('lang') is None:
+            options['lang'] = app.INDEXER_DEFAULT_LANGUAGE
+        key = self._normalize_add_key(indexer, indexer_id)
+        with self.lock:
+            existing_item = self._check_add_show_locked(key, show_dir, options)
+            if existing_item is not None:
+                return existing_item, False
+            queue_item_obj = QueueItemAdd(key[0], key[1], show_dir, **options)
+            queue_item_obj.added = datetime.utcnow()
+            self.queue.append(queue_item_obj)
+            return queue_item_obj, True
 
+    def addShow(self, indexer, indexer_id, show_dir, **options):
+        queue_item_obj, _ = self.reserve_add_show(indexer, indexer_id, show_dir, **options)
         return queue_item_obj
 
     def changeIndexer(self, old_slug, new_slug):

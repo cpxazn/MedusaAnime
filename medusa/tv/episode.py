@@ -269,6 +269,13 @@ class Episode(TV):
             self._specify_episode(self.season, self.episode)
             self.check_for_meta_files()
 
+    PATCH_STATE_FIELDS = ('status', 'quality', 'watched', 'absolute_number', 'airdate')
+
+    def reset_dirty(self):
+        """Keep a clean reference for fields independently updated by the episode API."""
+        super(Episode, self).reset_dirty()
+        self._patch_baseline = tuple(getattr(self, field) for field in self.PATCH_STATE_FIELDS)
+
     def __getattr__(self, item):
         """Get attribute values for deprecated attributes."""
         try:
@@ -1922,7 +1929,7 @@ class Episode(TV):
 
         return sanitize_filename(self._format_pattern(name_groups[-1], multi, anime_type, show_name=title))
 
-    def rename(self):
+    def rename(self, *, guard=None, association_index=None, on_move=None):
         """Rename an episode file and all related files to the location and filename as specified in naming settings."""
         if not self.is_location_valid():
             log.warning('{id} Skipping rename, location does not exist: {location}',
@@ -1933,8 +1940,6 @@ class Episode(TV):
         absolute_current_path_no_ext, file_ext = os.path.splitext(self.location)
         new_location = absolute_proper_path + file_ext
         absolute_current_path_no_ext_length = len(absolute_current_path_no_ext)
-
-        related_subs = []
 
         log.debug(
             '{id}: Renaming/moving episode from the base path {location} to {new_location}', {
@@ -1955,14 +1960,13 @@ class Episode(TV):
             )
             return
 
-        related_files = post_processor.PostProcessor(self.location).list_associated_files(
-            self.location, subfolders=True)
-
-        # This is wrong. Cause of pp not moving subs.
-        if self.series.subtitles and app.SUBTITLES_DIR != '':
-            related_subs = post_processor.PostProcessor(
-                self.location
-            ).list_associated_files(app.SUBTITLES_DIR, subfolders=True, subtitles_only=True)
+        processor = post_processor.PostProcessor(self.location)
+        if association_index is not None:
+            related_files = processor.list_associated_files(
+                self.location, subfolders=True, index=association_index)
+        else:
+            related_files = processor.list_associated_files(
+                self.location, subfolders=True)
 
         log.debug(
             '{id} Files associated to {location}: {related_files}', {
@@ -1972,12 +1976,19 @@ class Episode(TV):
             }
         )
 
+        # API batches must confirm ownership after discovery.
+        if guard is not None and not guard(self, new_location, related_files):
+            log.warning('Skipping rename: ownership or paths changed for {location}', {'location': self.location})
+            return
+
+        old_location = self.location
         # move the ep file
         result = helpers.rename_ep_file(self.location, absolute_proper_path, absolute_current_path_no_ext_length)
         if result:
             notifiers.synoindex_notifier.move_file(self.location, new_location)
 
         # move related files
+        related_results = []
         for cur_related_file in related_files:
             # We need to fix something here because related files can be in subfolders
             # and the original code doesn't handle this (at all)
@@ -1990,17 +2001,13 @@ class Episode(TV):
 
             cur_result = helpers.rename_ep_file(cur_related_file, proper_related_path,
                                                 absolute_current_path_no_ext_length + len(subfolder))
+            related_results.append((cur_related_file, bool(cur_result)))
             if not cur_result:
                 log.warning('{id}: Unable to rename file {cur_file}',
                             {'id': self.indexerid, 'cur_file': cur_related_file})
 
-        for cur_related_sub in related_subs:
-            absolute_proper_subs_path = os.path.join(app.SUBTITLES_DIR, self.formatted_filename())
-            cur_result = helpers.rename_ep_file(cur_related_sub, absolute_proper_subs_path,
-                                                absolute_current_path_no_ext_length)
-            if not cur_result:
-                log.warning('{id}: Unable to rename file {cur_file}',
-                            {'id': self.indexerid, 'cur_file': cur_related_sub})
+        if on_move is not None:
+            on_move(old_location, new_location, bool(result), related_results)
 
         # save the ep
         with self.lock:

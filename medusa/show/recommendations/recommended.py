@@ -20,9 +20,12 @@ from __future__ import unicode_literals
 import logging
 import os
 import posixpath
+import re
 from collections import defaultdict
 from datetime import datetime
 from os.path import join
+
+from dogpile.cache.api import NO_VALUE
 
 from medusa import app, db, helpers
 from medusa.cache import recommended_series_cache
@@ -35,12 +38,43 @@ from medusa.session.core import MedusaSession
 
 from simpleanidb import Anidb
 
-from six import PY2, ensure_text
+from six import PY2, ensure_text, integer_types, string_types
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
 
 session = MedusaSession()
+
+#: Both catalogues stay far below this; longer digit runs are junk.
+MAX_ID_DIGITS = 9
+_MAX_ID = 10 ** MAX_ID_DIGITS - 1
+
+ANIDB_TO_TVDB_NAMESPACE = 'anidb_to_tvdb_v2'
+TVDB_TO_ANIDB_NAMESPACE = 'tvdb_to_anidb_v2'
+ANIDB_RECOMMENDED_NAMESPACE = 'anidb_v2'
+RECOMMENDED_SERIES_NAMESPACES = {
+    'anidb': ANIDB_RECOMMENDED_NAMESPACE,
+}
+
+
+def positive_id(value):
+    """Return a positive ASCII decimal ID as int, or None for anything invalid."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, integer_types):
+        return value if 0 < value <= _MAX_ID else None
+    if isinstance(value, string_types):
+        if re.fullmatch(r'[0-9]{1,%d}' % MAX_ID_DIGITS, value):
+            parsed = int(value)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _normalize_id_list(values):
+    """Return only positive, valid IDs from an upstream list."""
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [aid for aid in (positive_id(value) for value in values) if aid is not None]
 
 
 class LazyApi(object):
@@ -187,11 +221,12 @@ class RecommendedShow(BasePopular):
         except Exception:
             return False
         else:
-            if anime:
+            aid = positive_id(anime[0]) if anime else None
+            if aid is not None:
                 # flag the show as anime
                 self.is_anime = True
                 # Write the anidb aid to the dictionary of id's
-                self.ids['aid'] = anime[0]
+                self.ids['aid'] = aid
                 return True
         return False
 
@@ -355,26 +390,52 @@ def create_key(namespace, fn, **kw):
     return generate_key
 
 
+@recommended_series_cache.cache_on_arguments(
+    namespace=TVDB_TO_ANIDB_NAMESPACE, function_key_generator=create_key,
+    should_cache_fn=lambda values: bool(_normalize_id_list(values)))
 @LazyApi.load_anidb_api
-@recommended_series_cache.cache_on_arguments(namespace='tvdb_to_anidb', function_key_generator=create_key)
+def _cached_tvdb_to_aid(tvdb_id):
+    """Resolve a TVDB id to valid AniDB aids, caching only non-empty results."""
+    return _normalize_id_list(LazyApi.anidb_api.tvdb_id_to_aid(tvdbid=tvdb_id))
+
+
 def cached_tvdb_to_aid(tvdb_id):
-    """
-    Try to match an anidb id with a tvdb id.
+    """Try to match an anidb id with a tvdb id, using the versioned cache."""
+    tvdb_id = positive_id(tvdb_id)
+    if tvdb_id is None:
+        return []
+    cached = _cached_tvdb_to_aid.get(tvdb_id)
+    if cached is not NO_VALUE:
+        aids = _normalize_id_list(cached)
+        if aids:
+            return aids
+        # Never trust a stale cached miss/invalid entry: re-read the catalogue.
+        _cached_tvdb_to_aid.invalidate(tvdb_id)
+    return _normalize_id_list(_cached_tvdb_to_aid(tvdb_id))
 
-    Use dogpile cache to return a cached id if available.
-    """
-    return LazyApi.anidb_api.tvdb_id_to_aid(tvdbid=tvdb_id)
 
-
+@recommended_series_cache.cache_on_arguments(
+    namespace=ANIDB_TO_TVDB_NAMESPACE, function_key_generator=create_key,
+    should_cache_fn=lambda value: positive_id(value) is not None)
 @LazyApi.load_anidb_api
-@recommended_series_cache.cache_on_arguments(namespace='anidb_to_tvdb', function_key_generator=create_key)
-def cached_aid_to_tvdb(aid):
-    """
-    Try to match a tvdb id with an anidb id.
+def _cached_aid_to_tvdb(aid):
+    """Resolve an AniDB aid to a valid TVDB id, caching only valid mappings."""
+    return positive_id(LazyApi.anidb_api.aid_to_tvdb_id(aid=aid))
 
-    Use dogpile cache to return a cached id if available.
-    """
-    return LazyApi.anidb_api.aid_to_tvdb_id(aid=aid)
+
+def cached_aid_to_tvdb(aid):
+    """Try to match a tvdb id with an anidb id, using the versioned cache."""
+    aid = positive_id(aid)
+    if aid is None:
+        return None
+    cached = _cached_aid_to_tvdb.get(aid)
+    if cached is not NO_VALUE:
+        mapped = positive_id(cached)
+        if mapped is not None:
+            return mapped
+        # Never trust a stale cached miss/invalid entry: re-read the catalogue.
+        _cached_aid_to_tvdb.invalidate(aid)
+    return positive_id(_cached_aid_to_tvdb(aid))
 
 
 @LazyApi.load_imdb_api
@@ -437,8 +498,9 @@ def get_all_recommended_series_from_cache(indexers):
         if not index:
             continue
 
+        namespace = RECOMMENDED_SERIES_NAMESPACES.get(indexer, indexer)
         for index_item in index:
-            key = '{indexer}_{series_id}'.format(indexer=indexer, series_id=index_item)
+            key = '{namespace}_{series_id}'.format(namespace=namespace, series_id=index_item)
             series = recommended_series_cache.get(key)
             if series:
                 all_series.append(series)
