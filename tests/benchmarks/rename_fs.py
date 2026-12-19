@@ -10,13 +10,12 @@ explicit API calls (including aliases), not kernel syscalls or implicit d_type
 fallbacks. Boundary probes report observations, not expected unsafe behavior.
 """
 import os
-import shutil
 import sqlite3
 import sys
 from collections import Counter
 from pathlib import Path
 
-from medusa import db, rename_events
+from medusa import db, rename_events, rename_transaction
 
 import pytest
 
@@ -120,7 +119,7 @@ def test_work(organize_env, library, monkeypatch, layout, count, noise, subs):  
     print(layout, count, noise, 'subs', subs, dict(costs))
 
 
-@pytest.mark.parametrize('fault', ['media', 'subtitle', 'abort-clean', 'abort-dirty'])
+@pytest.mark.parametrize('fault', ['media', 'subtitle', 'abort-clean', 'abort-dirty', 'ignore-clean', 'ignore-dirty'])
 def test_boundary(organize_env, library, monkeypatch, fault):  # noqa: F811
     """Observe late destination creation or a real rejected SQLite save."""
     root = organize_env['show_root']
@@ -131,7 +130,7 @@ def test_boundary(organize_env, library, monkeypatch, fault):  # noqa: F811
     target = root / (cached.proper_path() + '.mkv')
     subtitle = target.with_suffix('.srt')
     injected = []
-    move = shutil.move
+    move = rename_transaction._publish
 
     def race(src, dst, *args, **kwargs):
         if Path(src) == (source if fault == 'media' else sidecar):
@@ -141,21 +140,27 @@ def test_boundary(organize_env, library, monkeypatch, fault):  # noqa: F811
         return move(src, dst, *args, **kwargs)
 
     con = db.DBConnection()
-    if fault.startswith('abort'):
+    if '-' in fault:
         cached.reset_dirty()
-        if fault == 'abort-dirty':
+        if fault.endswith('dirty'):
             cached.name = 'unsaved'
-        con.action("CREATE TRIGGER reject BEFORE UPDATE ON tv_episodes BEGIN SELECT RAISE(ABORT, 'probe'); END")
+        action = "ABORT, 'probe'" if fault.startswith('abort') else 'IGNORE'
+        con.action('CREATE TRIGGER reject BEFORE UPDATE ON tv_episodes BEGIN SELECT RAISE(' + action + '); END')
     else:
-        monkeypatch.setattr(shutil, 'move', race)
+        monkeypatch.setattr(rename_transaction, '_publish', race)
+    before = cached.location, cached.name, cached.dirty
     try:
         rename('s1e1')
     except sqlite3.IntegrityError as exc:
         assert fault.startswith('abort') and 'probe' in str(exc)
-    if not fault.startswith('abort'):
+    if '-' not in fault:
         assert injected == [target if fault == 'media' else subtitle]
     with sqlite3.connect(con.path) as reader:
         persisted, = reader.execute('SELECT location FROM tv_episodes').fetchone()
     reader.close()
     disk = {p.name: p.read_bytes() for p in (source, sidecar, target, subtitle) if p.exists()}
     print(fault, disk, 'db', Path(persisted).name, 'cache', Path(cached.location).name, cached.name, 'dirty', cached.dirty)
+    expected = {source.name: b'source.mkv', sidecar.name: b'sub'}
+    if injected:
+        expected[injected[0].name] = b'other'
+    assert (disk, persisted, (cached.location, cached.name, cached.dirty)) == (expected, str(source), before)

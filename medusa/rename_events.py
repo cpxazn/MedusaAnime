@@ -3,6 +3,7 @@
 import os
 import struct
 import sys
+from collections import Counter
 from contextlib import suppress
 
 
@@ -30,6 +31,7 @@ class RenameEvents:
     def __init__(self):
         self.fd = None
         self.watches = {}
+        self.watched_files = {}
         self.file_watches = 0
         if sys.platform != 'linux':
             return
@@ -50,6 +52,8 @@ class RenameEvents:
 
     def close(self):
         """Drop all watches, including any queued events."""
+        self.watches.clear()
+        self.watched_files.clear()
         if self.fd is not None:
             fd, self.fd = self.fd, None
             with suppress(OSError):
@@ -81,24 +85,46 @@ class RenameEvents:
         try:
             for path in paths:
                 # IN_DONT_FOLLOW | IN_MODIFY | IN_ATTRIB; renames alone are fine.
-                if self._add(self.fd, os.fsencode(path), 0x02000000 | 0x02 | 0x04) < 0:
+                wd = self._add(self.fd, os.fsencode(path), 0x02000000 | 0x02 | 0x04)
+                if wd < 0:
                     self.close()
                     return
+                self.watched_files[os.path.abspath(path)] = wd
                 self.file_watches += 1
         except (OSError, ValueError):
             self.close()
 
-    def matches(self, moves=()):
+    def matches(self, moves=(), *, linked=False):
         """Require complete ordered pairs, then EAGAIN. No waiting for missing halves."""
         if self.fd is None:
             return False
-        expected = iter(moves)
+        # The API publishes all links first and only then retires originals.
+        # Never accept unpaired events for ordinary rename callers.
+        attrib_budget = Counter()
+        if linked:
+            creates = [self._event(dst, 0x100, 0) for _, dst in moves]
+            deletes = [self._event(src, 0x200, 0) for src, _ in moves]
+            expected = iter(creates + deletes)
+            # Linking and unlinking a watched regular file updates nlink/ctime (IN_ATTRIB).
+            for src, _ in moves:
+                fwd = self.watched_files.get(os.path.abspath(src))
+                if fwd is not None:
+                    attrib_budget[fwd] += 2
+        else:
+            expected = iter(moves)
         pending = None
         while True:
             try:
                 data = os.read(self.fd, 16384)
             except BlockingIOError:
-                return pending is None and next(expected, None) is None
+                if pending is None and next(expected, None) is None and not attrib_budget:
+                    if linked:
+                        for src, dst in moves:
+                            src_abs = os.path.abspath(src)
+                            if src_abs in self.watched_files:
+                                self.watched_files[os.path.abspath(dst)] = self.watched_files.pop(src_abs)
+                    return True
+                return False
             except OSError:
                 return False
             if not data:
@@ -111,9 +137,22 @@ class RenameEvents:
                 offset += _EVENT.size
                 raw = data[offset:offset + size]
                 offset += size
-                if not cookie or len(raw) != size or not raw.endswith(b'\0'):
+                if len(raw) != size:
+                    return False
+                if linked and size == 0 and mask == 0x04 and cookie == 0:
+                    if not attrib_budget[wd]:
+                        return False
+                    attrib_budget[wd] -= 1
+                    if not attrib_budget[wd]:
+                        del attrib_budget[wd]
+                    continue
+                if (not linked and not cookie) or not raw.endswith(b'\0'):
                     return False  # includes overflow, ignored watches and non-move events
                 event = (wd, mask, cookie, raw.rstrip(b'\0'))
+                if linked:
+                    if event != next(expected, None):
+                        return False
+                    continue
                 if pending is None:
                     pair = next(expected, None)
                     if pair is None or event != self._event(pair[0], _FROM, cookie):

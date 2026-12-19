@@ -5,11 +5,13 @@ from __future__ import unicode_literals
 import logging
 import os
 import stat
+from copy import copy
 from functools import partial
 
 from medusa import app, db, helpers, notifiers, subtitles, ui, ws
 from medusa.helper.exceptions import ShowDirectoryNotFoundException
 from medusa.logger.adapters.style import BraceAdapter
+from medusa.rename_transaction import publish_group
 from medusa.season_discovery import AssociationIndex, _stamp
 from medusa.season_organizer import (
     OrganizeConflictError,
@@ -75,7 +77,7 @@ class _RenameBatch(object):
         self.reserved = set()
         self.batch_paths = set()
         self.index = AssociationIndex()
-        self._pending_targets = ()
+        self._pending_targets = []
         self._discover_series()
 
     def _version(self):
@@ -197,6 +199,7 @@ class _RenameBatch(object):
             if (self.root != self.series.location or self.identity != (self.series.indexer, self.series.series_id)
                     or _file_stamp(source) != before or not os.path.isabs(source)):
                 return False
+            stamps = [before] + [_file_stamp(path) for path in companions]
             if not self.index.validate_for(source, companions):
                 self.index.invalidate()
                 return False
@@ -224,7 +227,7 @@ class _RenameBatch(object):
             return False
         # Discovery is only a hint: new companions or naming changes must
         # also be checked, and a changed DB invalidates the entire batch.
-        uncovered = paths - self.batch_paths
+        uncovered = (paths | {_norm_path(source)}) - self.batch_paths
         self.batch_paths.update(uncovered)
         if not self._current():
             self._discover()
@@ -239,24 +242,81 @@ class _RenameBatch(object):
         if self._group(key) != group or any(path in self.owners for path in paths):
             return False
         self.reserved.update(paths)
-        self.expected = {row['episode_id']: dict(row, location=destination) for row in group}
-        self._pending_targets = list(zip(companions, targets[1:]))
+        self._pending_targets = list(zip([source] + companions, targets, stamps))
         return True
 
-    def _on_move(self, old_location, new_location, result, related_results):
-        target_map = dict(self._pending_targets)
-        self._pending_targets = ()
-        if not result or any(not ok for _, ok in related_results):
+    def _publish(self, key, group, objects, cleanup):
+        moves = self._pending_targets
+        source, destination, _ = moves[0]
+        expected = {row['episode_id']: dict(row, location=destination) for row in group}
+        try:
+            with publish_group(self.root, moves) as (verify, created_dirs, state):
+                # No SQLite write lock during copies. Revalidate a changed snapshot before BEGIN.
+                if self._version() != self.version:
+                    self._discover()
+                    paths = [target for _, target, _ in moves] + [src for src, _, _ in moves[1:]]
+                    if (self.root != self.series.location or self.identity != (self.series.indexer, self.series.series_id)
+                            or self._group(key) != group or any(_norm_path(path) in self.owners for path in paths)):
+                        raise db.StaleRecordError('Rename ownership changed')
+                previews = []
+                updates = []
+                for row, obj in zip(group, objects):
+                    preview = copy(obj)
+                    preview.location = destination
+                    preview.check_for_meta_files(save=False)
+                    previews.append(preview)
+                    identity = (row['episode_id'],) + self.identity + (row['season'], row['episode'])
+                    updates.append((
+                        'UPDATE tv_episodes SET location = ?, file_size = ?, hasnfo = ?, hastbn = ? '
+                        'WHERE episode_id = ? AND indexer = ? AND showid = ? AND season = ? AND episode = ? '
+                        'AND location = ?',
+                        (destination, preview.file_size, preview.hasnfo, preview.hastbn) + identity + (row['location'],)))
+
+                def check(connection, written):
+                    # DBConnection.select would commit the transaction. Use this raw snapshot throughout.
+                    version = connection.execute('SELECT data_version FROM pragma_data_version').fetchone()
+                    external, local = self.version
+                    if version['data_version'] != external or connection.total_changes != local + written * len(group):
+                        raise db.StaleRecordError('Concurrent write during rename')
+                    if written:
+                        for row, preview in zip(group, previews):
+                            saved = connection.execute(
+                                'SELECT location, file_size, hasnfo, hastbn FROM tv_episodes '
+                                'WHERE episode_id = ? AND indexer = ? AND showid = ? AND season = ? AND episode = ?',
+                                (row['episode_id'],) + self.identity + (row['season'], row['episode'])).fetchone()
+                            if (not saved or saved['location'] != destination or
+                                    saved['file_size'] != preview.file_size or
+                                    bool(saved['hasnfo']) != bool(preview.hasnfo) or
+                                    bool(saved['hastbn']) != bool(preview.hastbn)):
+                                raise db.StaleRecordError('Rename not persisted')
+                    verify()
+
+                self.con.mass_action(updates, expected_rowcount=1, transaction_check=check)
+        except (OSError, OrganizeConflictError, ValueError, db.StaleRecordError) as error:
             self.index.invalidate()
+            log.warning('Rename of {source} failed: {error!r}', {'source': source, 'error': error})
             return
-        moves = [(old_location, new_location)]
-        for src, _ in related_results:
-            dst = target_map.get(src)
-            if not dst:
-                self.index.invalidate()
-                return
-            moves.append((src, dst))
-        self.index.apply_moves(moves)
+
+        self.expected = expected
+        self.series.invalidate_prev_airdate()
+        for row, preview in zip(group, previews):
+            cached = self.series.episodes.get(row['season'], {}).get(row['episode'])
+            if cached is not None:
+                with cached.lock:
+                    if not cached.dirty or cached._location == row['location']:
+                        cached._location = destination
+                    if not cached.dirty:
+                        object.__setattr__(cached, 'file_size', preview.file_size)
+                        object.__setattr__(cached, 'hasnfo', preview.hasnfo)
+                        object.__setattr__(cached, 'hastbn', preview.hastbn)
+        if state['retired']:
+            cleanup.update(os.path.dirname(src) for src, _, _ in moves)
+            self.index.apply_moves([(src, target) for src, target, _ in moves], linked=True)
+        else:
+            self.index.invalidate()
+        for directory in created_dirs:
+            notifiers.synoindex_notifier.addFolder(directory)
+        notifiers.synoindex_notifier.move_file(source, destination)
 
     def run(self, slugs):
         """Freeze requested groups before writes; fresh reads may veto but never retarget them."""
@@ -315,7 +375,7 @@ class _RenameBatch(object):
             if self._version() != self.version:
                 self._discover()
 
-        with helpers.defer_empty_folder_cleanup():
+        with helpers.defer_empty_folder_cleanup() as cleanup:
             for key, group, before, objects in ready:
                 self.index.refresh_if_stale()
                 episode = objects[0]
@@ -325,25 +385,10 @@ class _RenameBatch(object):
                     episode.rename(
                         guard=partial(self._guard, key, group, before),
                         association_index=self.index,
-                        on_move=self._on_move,
+                        publish=partial(self._publish, key, group, objects, cleanup),
                     )
                 finally:
                     episode.related_episodes = previous
-                # A move can succeed even when SQLite rejects or ignores the
-                # update. Publish only persisted locations, never detached
-                # metadata or dirty flags, and never on an exception.
-                for row, obj in zip(group, objects):
-                    # Another reader may have populated the cache since preview.
-                    cached = self.series.episodes.get(row['season'], {}).get(row['episode'])
-                    if cached is None or cached is obj or obj.location == row['location']:
-                        continue
-                    with cached.lock:
-                        persisted = self.con.selectOne(
-                            'SELECT location FROM tv_episodes WHERE episode_id = ? AND indexer = ? AND showid = ? '
-                            'AND season = ? AND episode = ?',
-                            (row['episode_id'],) + self.identity + (row['season'], row['episode']))
-                        if persisted and persisted['location'] == obj.location:
-                            cached._location = obj.location
 
 
 class SeriesOperationHandler(BaseRequestHandler):

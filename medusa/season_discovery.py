@@ -240,7 +240,7 @@ class AssociationIndex:
                 return False
         return not self._events or self._events.matches()
 
-    def apply_moves(self, moves):
+    def apply_moves(self, moves, *, linked=False):
         """Reconcile expected moves into cached directories or explicitly invalidate on drift."""
         if not self._directories or not moves:
             return
@@ -269,7 +269,7 @@ class AssociationIndex:
             # Sample stamps before the final drain; later events remain queued
             # for refresh_if_stale and the pre-publication guard.
             if self._events:
-                if not self._events.matches(normalized):
+                if not self._events.matches(normalized, linked=linked):
                     self.invalidate(touched)
             elif self._events is None:
                 # Standalone callers have no batch refresh contract.

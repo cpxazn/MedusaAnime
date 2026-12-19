@@ -584,7 +584,7 @@ class Episode(TV):
             )
         return new_subtitles
 
-    def check_for_meta_files(self):
+    def check_for_meta_files(self, save=True):
         """Check Whether metadata files has changed. And write the current set self.hasnfo and set.hastbn.
 
         :return: Whether a database update should be done on the episode.
@@ -617,7 +617,7 @@ class Episode(TV):
         self.hastbn = any(all_tbns)
 
         changed = oldhasnfo != self.hasnfo or oldhastbn != self.hastbn
-        if changed:
+        if changed and save:
             self.save_to_db()
 
         return changed
@@ -1929,7 +1929,7 @@ class Episode(TV):
 
         return sanitize_filename(self._format_pattern(name_groups[-1], multi, anime_type, show_name=title))
 
-    def rename(self, *, guard=None, association_index=None, on_move=None):
+    def rename(self, *, guard=None, association_index=None, on_move=None, publish=None):
         """Rename an episode file and all related files to the location and filename as specified in naming settings."""
         if not self.is_location_valid():
             log.warning('{id} Skipping rename, location does not exist: {location}',
@@ -1980,6 +1980,9 @@ class Episode(TV):
         if guard is not None and not guard(self, new_location, related_files):
             log.warning('Skipping rename: ownership or paths changed for {location}', {'location': self.location})
             return
+
+        if publish is not None:
+            return publish()
 
         old_location = self.location
         # move the ep file
