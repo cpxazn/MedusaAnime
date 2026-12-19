@@ -9,8 +9,7 @@ from typing import List, Optional
 
 from bs4 import BeautifulSoup
 
-from medusa import app
-from medusa.clients.anime import AnimeSeries, AnimeSeason, AnimeSource
+from medusa.clients.anime import AnimeSeries, AnimeSource
 from medusa.logger.adapters.style import BraceAdapter
 from medusa.session.core import MedusaSession
 
@@ -48,10 +47,10 @@ class LiveChartClient(AnimeSource):
 
     def _get(self, url: str) -> Optional[BeautifulSoup]:
         """Make a GET request and return parsed HTML.
-        
+
         Args:
             url: URL to fetch
-            
+
         Returns:
             Parsed BeautifulSoup object or None on error
         """
@@ -65,12 +64,12 @@ class LiveChartClient(AnimeSource):
 
     def search(self, query: str, include_details: bool = False, limit: Optional[int] = None) -> List[AnimeSeries]:
         """Search for anime by title.
-        
+
         Args:
             query: Search query string
             include_details: Whether to request enriched metadata when supported; LiveChart search cards are already enriched
             limit: Optional maximum number of results to return
-            
+
         Returns:
             List of matching AnimeSeries objects
         """
@@ -120,12 +119,12 @@ class LiveChartClient(AnimeSource):
 
     def get_seasonal(self, year: int, season: str, source_sort: Optional[str] = None) -> List[AnimeSeries]:
         """Get seasonal anime for a given year/season.
-        
+
         Args:
             year: Year (e.g., 2026)
             season: Season (SPRING, SUMMER, FALL, WINTER)
             source_sort: Optional source-specific sort key, ignored for LiveChart
-            
+
         Returns:
             List of AnimeSeries for the season
         """
@@ -146,16 +145,16 @@ class LiveChartClient(AnimeSource):
 
     def get_details(self, anime_id: int) -> AnimeSeries:
         """Get detailed information for a specific anime.
-        
+
         Args:
             anime_id: LiveChart anime ID
-            
+
         Returns:
             AnimeSeries object with full details
         """
         anime_url = self.ANIME_URL.format(anime_id=anime_id)
         soup = self._get(anime_url)
-        
+
         if not soup:
             return AnimeSeries(anime_id=anime_id, source='livechart')
 
@@ -163,10 +162,10 @@ class LiveChartClient(AnimeSource):
 
     def get_upcoming(self, limit: int = 20) -> List[AnimeSeries]:
         """Get upcoming anime releases.
-        
+
         Args:
             limit: Maximum number of results to return
-            
+
         Returns:
             List of upcoming AnimeSeries objects
         """
@@ -414,11 +413,11 @@ class LiveChartClient(AnimeSource):
 
     def _parse_anime_details(self, soup: BeautifulSoup, anime_id: int) -> AnimeSeries:
         """Parse detailed anime information from the anime page.
-        
+
         Args:
             soup: Parsed HTML of the anime page
             anime_id: LiveChart anime ID
-            
+
         Returns:
             AnimeSeries object with full details
         """
@@ -468,7 +467,7 @@ class LiveChartClient(AnimeSource):
             info_section = soup.find('section', id=re.compile(r'anime-info', re.I))
             if not info_section:
                 info_section = soup.find('section', class_=re.compile(r'info', re.I))
-            
+
             if info_section:
                 anime = self._parse_anime_info(info_section, anime)
 
@@ -480,7 +479,7 @@ class LiveChartClient(AnimeSource):
                     anime.image_url = img.get('src') or img.get('data-src')
 
             # Get URL
-            anime.url = f"{self.BASE_URL}/anime/{anime_id}"
+            anime.url = f'{self.BASE_URL}/anime/{anime_id}'
 
             # External IDs (AniDB, AniList, MAL, TVDB)
             for link in soup.find_all('a', href=True):
@@ -579,33 +578,33 @@ class LiveChartClient(AnimeSource):
 
     def _parse_anime_info(self, info_section, anime: AnimeSeries) -> AnimeSeries:
         """Parse anime metadata from info section.
-        
+
         Args:
             info_section: BeautifulSoup element with anime info
             anime: AnimeSeries to update
-            
+
         Returns:
             Updated AnimeSeries
         """
         try:
             # Find all info rows (typically <li> or <div> elements)
             info_items = info_section.find_all(['li', 'div', 'tr'], class_=re.compile(r'media|type|status|date|episode', re.I))
-            
+
             for item in info_items:
                 text = item.get_text(strip=True).lower()
-                
+
                 # Anime type (TV, Movie, OVA, etc.)
                 if 'media' in text or 'type' in text:
                     media_type = self._extract_value(item)
                     if media_type:
                         anime.anime_type = media_type.upper()
-                
+
                 # Status (airing, finished, etc.)
                 if 'status' in text:
                     status = self._extract_value(item)
                     if status:
                         anime.status = status.lower()
-                
+
                 # Episodes
                 if 'episode' in text:
                     ep_text = self._extract_value(item)
@@ -644,7 +643,7 @@ class LiveChartClient(AnimeSource):
             genre_section = info_section.find('section', id=re.compile(r'anime-genre', re.I)) if hasattr(info_section, 'find') else None
             if not genre_section:
                 genre_section = info_section.find(class_=re.compile(r'genre', re.I)) if hasattr(info_section, 'find') else None
-            
+
             if genre_section:
                 genre_links = genre_section.find_all('a', href=re.compile(r'/genre/'))
                 anime.genres = [link.get_text(strip=True) for link in genre_links]
@@ -656,10 +655,10 @@ class LiveChartClient(AnimeSource):
 
     def _extract_value(self, element) -> str:
         """Extract value text from an info item.
-        
+
         Args:
             element: BeautifulSoup element
-            
+
         Returns:
             Value string or None
         """
@@ -674,10 +673,10 @@ class LiveChartClient(AnimeSource):
 
     def _month_to_season(self, month: int) -> str:
         """Convert month number to season.
-        
+
         Args:
             month: Month number (1-12)
-            
+
         Returns:
             Season string (SPRING, SUMMER, FALL, WINTER)
         """
