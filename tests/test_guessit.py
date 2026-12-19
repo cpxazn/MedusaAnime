@@ -8,11 +8,15 @@ import os
 from types import SimpleNamespace
 
 import guessit
+
 import medusa.name_parser.guessit_parser as sut
-from medusa.scene_exceptions import TitleException
 from medusa import app
+from medusa.scene_exceptions import TitleException
+
 import pytest
-from six import binary_type, text_type, iteritems
+
+from six import binary_type, iteritems, text_type
+
 import yaml
 
 __location__ = os.path.realpath(os.path.join(os.getcwd(), os.path.dirname(__file__)))
@@ -109,6 +113,23 @@ def test_expected_title_repeated_in_path(tvshow, monkeypatch):
     assert result['season'] == 2
     assert result['episode'] == 28
     assert result['episode_title'] == 'Comment tout se termine-t-il'
+
+
+@pytest.mark.parametrize('release_name,expected_group', [
+    ('[SubsPlease] Show Name - 12 (720p).mkv', 'SubsPlease'),
+    ('[Erai-raws] Show Name - 12 (720p).mkv', 'Erai-raws'),
+    ('[Judas] Show Name - 12 (720p).mkv', 'Judas'),
+    ('[Kakumei.Subs] Show Name - 12 (720p).mkv', 'Kakumei.Subs'),
+    ('[-Group] Show Name - 12 (720p).mkv', '-Group'),
+    ('Show.Name.12.720p.WEB.x264-Tsundere-Raws.mkv', 'Tsundere-Raws'),
+    ('Show.Name.12.720p.WEB.x264 - Erai-raws.mkv', 'Erai-raws'),
+    ('Show.Name.12.720p.WEB.x264 - -Team-X-.mkv', '-Team-X-'),
+    ('Show.Name.12.720p.WEB.x264 - Team+One.mkv', 'Team+One'),
+])
+def test_anime_release_group(release_name, expected_group):
+    result = sut.guessit(release_name, options={'show_type': 'anime'}, cached=False)
+
+    assert result['release_group'] == expected_group
 
 
 @pytest.mark.parametrize('release_name,expected', _parameters())
