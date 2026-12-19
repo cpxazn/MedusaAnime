@@ -381,7 +381,7 @@
 : title: Show Name
   absolute_episode: 727
   episode: 727
-  release_group: SomeGroup
+  release_group: SomeGroup-Fansub
   screen_size: 720p
   aspect_ratio: '1.778'
   subtitle_language: fr
@@ -396,7 +396,7 @@
   screen_size: 720p
   subtitle_language: fr
   crc32: 1921E00C
-  release_group: SomeGroup
+  release_group: SomeGroup-Fansub
   type: episode
 
 # anime_french_fansub
@@ -572,7 +572,7 @@
   audio_codec: AAC
   aspect_ratio: '1.778'
   crc32: 379759DB
-  release_group: Group
+  release_group: Group-Subs
   type: episode
 
 # anime_standard_round
@@ -585,7 +585,7 @@
   video_encoder: x264
   aspect_ratio: '1.778'
   audio_codec: AAC
-  release_group: SomeGroup
+  release_group: SomeGroup-Subs
   type: episode
 
 # anime_slash
