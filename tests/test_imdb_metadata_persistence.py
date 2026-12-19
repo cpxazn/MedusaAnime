@@ -13,6 +13,8 @@ from mock.mock import Mock
 
 import pytest
 
+from tests.series_schema import create_series_table
+
 
 @pytest.fixture
 def imdb_database(monkeypatch):
@@ -22,12 +24,7 @@ def imdb_database(monkeypatch):
         'CREATE TABLE imdb_info (imdb_info_id INTEGER PRIMARY KEY, indexer NUMERIC, indexer_id INTEGER, '
         'imdb_id TEXT, title TEXT, year NUMERIC)'
     )
-    connection.execute(
-        'CREATE TABLE tv_shows (indexer, indexer_id, show_name, location, network, genre, classification, '
-        'runtime, quality, airs, status, flatten_folders, paused, air_by_date, anime, scene, sports, templates, '
-        'subtitles, notify_list, dvdorder, startyear, lang, imdb_id, last_update_indexer, rls_ignore_words, '
-        'rls_require_words, rls_ignore_exclude, rls_require_exclude, default_ep_status, plot, airdate_offset, show_lists)'
-    )
+    create_series_table(connection)
     database = object.__new__(db.DBConnection)
     database.filename = 'imdb-persistence-{0}'.format(id(connection))
     database.row_type = 'dict'
