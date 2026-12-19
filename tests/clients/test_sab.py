@@ -41,7 +41,7 @@ def submission(request, monkeypatch):
     result.series.is_anime = False
     result.series.indexerid = 123
     result.nzb_id = None
-    episode = Mock(airdate=datetime.date.today(), status=common.WANTED)
+    episode = Mock(airdate=datetime.date.today(), status=common.WANTED, location='')
     result.episodes = [episode]
     method = 'POST' if request.param == 'nzbdata' else 'GET'
     yield result, method

@@ -19,6 +19,7 @@ from medusa.indexers.config import EXTERNAL_IMDB, EXTERNAL_TRAKT, indexerConfig
 from medusa.indexers.imdb.api import ImdbIdentifier
 from medusa.indexers.utils import get_trakt_indexer
 from medusa.logger.adapters.style import BraceAdapter
+from medusa.queues.show_queue import DuplicateAddShowException, ShowAlreadyExistsException
 from medusa.search.queue import BacklogQueueItem
 from medusa.show.show import Show
 
@@ -538,13 +539,20 @@ class TraktChecker(object):
             allowed, preferred = Quality.split_quality(int(app.QUALITY_DEFAULT))
             quality = {'allowed': allowed, 'preferred': preferred}
 
-            app.show_queue_scheduler.action.addShow(indexer, indexer_id, None,
-                                                    default_status=status,
-                                                    quality=quality,
-                                                    season_folders=int(app.SEASON_FOLDERS_DEFAULT),
-                                                    paused=app.TRAKT_START_PAUSED,
-                                                    default_status_after=status,
-                                                    root_dir=location)
+            try:
+                app.show_queue_scheduler.action.addShow(indexer, indexer_id, None,
+                                                        default_status=status,
+                                                        quality=quality,
+                                                        season_folders=int(app.SEASON_FOLDERS_DEFAULT),
+                                                        paused=app.TRAKT_START_PAUSED,
+                                                        default_status_after=status,
+                                                        root_dir=location)
+            except (DuplicateAddShowException, ShowAlreadyExistsException) as error:
+                log.info("Skipping Trakt add for show '{show}': {error}", {
+                    'show': show_name,
+                    'error': error,
+                })
+                return
             tries = 0
             while tries < 3:
                 if Show.find_by_id(app.showList, indexer, indexer_id):

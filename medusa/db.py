@@ -196,7 +196,8 @@ class DBConnection(object):
         """
         return self.check_db_major_version(), self.check_db_minor_version()
 
-    def mass_action(self, querylist=None, logTransaction=False, fetchall=False, expected_rowcount=None):
+    def mass_action(self, querylist=None, logTransaction=False, fetchall=False, expected_rowcount=None,
+                    transaction_check=None):
         """
         Execute multiple queries
 
@@ -204,6 +205,8 @@ class DBConnection(object):
         :param logTransaction: Boolean to wrap all in one transaction
         :param fetchall: Boolean, when using a select query force returning all results
         :param expected_rowcount: Optional affected row count per write; a mismatch rolls back the entire batch
+        :param transaction_check: Optional check(connection, written) before and after writes under BEGIN IMMEDIATE.
+            Raise to abort. Use the supplied SQLite connection, never re-enter the wrapper lock.
         :return: list of results
         """
         if expected_rowcount is not None and fetchall:
@@ -217,8 +220,13 @@ class DBConnection(object):
 
         with db_locks[self.filename]:
             self._set_row_factory()
+            if transaction_check is not None and self.connection.in_transaction:
+                raise StaleRecordError('A checked batch requires its own transaction.')
             while attempt < 5:
                 try:
+                    if transaction_check is not None:
+                        self.connection.execute('BEGIN IMMEDIATE')
+                        transaction_check(self.connection, False)
                     for qu in querylist:
                         if len(qu) == 1:
                             if logTransaction:
@@ -230,6 +238,8 @@ class DBConnection(object):
                             sql_results.append(self._execute(qu[0], qu[1], fetchall=fetchall))
                         if expected_rowcount is not None and sql_results[-1].rowcount != expected_rowcount:
                             raise StaleRecordError('A record changed while preparing a conditional batch write.')
+                    if transaction_check is not None:
+                        transaction_check(self.connection, True)
                     self.connection.commit()
                     logger.log(u'Transaction with ' + str(len(sql_results)) + u' queries executed', logger.DEBUG)
 
@@ -256,7 +266,10 @@ class DBConnection(object):
                     logger.log(u'Fatal error executing query: ' + ex(e), logger.ERROR)
                     raise
 
-            # time.sleep(0.02)
+                except BaseException:
+                    if transaction_check is not None:
+                        self._try_rollback()
+                    raise
 
             return sql_results
 

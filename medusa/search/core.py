@@ -113,6 +113,10 @@ def snatch_result(result):
     if result is None:
         return False
 
+    if app.FREEZE_DOWNLOADED and any(Quality.frozen(ep.status, ep.location) for ep in result.episodes):
+        log.info('Skipping queued release: an episode is already acquired or pending')
+        return False
+
     result.priority = 0  # -1 = low, 0 = normal, 1 = high
     is_proper = False
 
@@ -400,6 +404,9 @@ def sort_results(results):
         wanted_results.append((result, score))
         wanted_results.sort(key=operator.itemgetter(1), reverse=True)
 
+    if app.FREEZE_DOWNLOADED:
+        wanted_results.sort(key=lambda item: Quality.first_grab_rank(item[0].quality), reverse=True)
+
     header = '{0:<6} {1}'.format('Score', 'Release')
     log.debug(
         u'Computed result scores:'
@@ -489,10 +496,12 @@ def wanted_episodes(series_obj, from_date):
             )
 
         ep_obj = series_obj.get_episode(episode['season'], episode['episode'])
+        if Quality.frozen(ep_obj.status, ep_obj.location):
+            continue
         ep_obj.wanted_quality = [
             quality
             for quality in all_qualities
-            if Quality.is_higher_quality(
+            if app.FREEZE_DOWNLOADED or Quality.is_higher_quality(
                 cur_quality, quality, allowed_qualities, preferred_qualities
             )
         ]
@@ -533,7 +542,9 @@ def maybe_rotate_anime_release_group(series_obj, episodes):
     overdue_cutoff = today - datetime.timedelta(days=fallback_days)
     overdue_episodes = [
         episode for episode in episodes
-        if getattr(episode, 'airdate', None)
+        if episode.status == common.WANTED and not Quality.frozen(episode.status, episode.location)
+        and not (episode.location and os.path.lexists(episode.location))
+        and getattr(episode, 'airdate', None)
         and episode.airdate > datetime.date.fromordinal(1)
         and episode.airdate <= overdue_cutoff
     ]
@@ -612,37 +623,18 @@ def search_for_needed_episodes(scheduler_start_time, force=False):
             log.error(u'Authentication error: {0}', ex(error))
             continue
 
-        # pick a single result for each episode, respecting existing results
+        # Cache buckets use only the episode number, even across unrelated series.
         for episode_no, results in iteritems(found_results):
-            if results[0].series.paused:
-                log.debug(u'Skipping {0} because the show is paused.', results[0].series.name)
-                continue
-
-            # if all results were rejected move on to the next episode
-            wanted_results = filter_results(results)
-            if not wanted_results:
-                log.debug(u'All found results for {0} were rejected.', results[0].series.name)
-                continue
-
-            best_result = pick_result(wanted_results)
-
-            if episode_no in (SEASON_RESULT, MULTI_EP_RESULT):
-                multi_results.append(best_result)
-            else:
-                # if it's already in the list (from another provider) and
-                # the newly found quality is no better then skip it
-                if episode_no in single_results:
-                    allowed_qualities, preferred_qualities = results[0].series.current_qualities
-                    if not Quality.is_higher_quality(single_results[episode_no].quality,
-                                                     best_result.quality, allowed_qualities,
-                                                     preferred_qualities):
-                        continue
-
-                single_results[episode_no] = best_result
+            for item in filter_results([result for result in results if not result.series.paused]):
+                if episode_no in (SEASON_RESULT, MULTI_EP_RESULT):
+                    multi_results.append(item)
+                else:
+                    key = (item.series.indexer, item.series.series_id, item.actual_season, episode_no)
+                    single_results.setdefault(key, []).append(item)
 
     threading.currentThread().name = original_thread_name
 
-    return combine_results(multi_results, list(itervalues(single_results)))
+    return combine_results(multi_results, [pick_result(group) for group in itervalues(single_results)])
 
 
 def delay_search(best_result):
@@ -705,6 +697,18 @@ def delay_search(best_result):
     return False
 
 
+def _still_needed(episodes, candidates, series, manual):
+    """Keep a fallback in reserve while looking for the best eligible resolution."""
+    target = 0
+    if app.FREEZE_DOWNLOADED and not manual:
+        allowed, preferred = series.current_qualities
+        target = max((Quality.first_grab_rank(q) for q in allowed + preferred), default=0)
+    covered = [ep for result in candidates
+               if result.episodes and (not target or Quality.first_grab_rank(result.quality) >= target)
+               for ep in result.episodes]
+    return [ep for ep in episodes if ep not in covered]
+
+
 def search_providers(series_obj, episodes, forced_search=False, down_cur_quality=False,
                      manual_search=False, manual_search_type=u'episode'):
     """
@@ -718,6 +722,11 @@ def search_providers(series_obj, episodes, forced_search=False, down_cur_quality
     :param manual_search_type: Episode or Season search
     :return: results for search
     """
+    if app.FREEZE_DOWNLOADED and not manual_search:
+        episodes = [ep for ep in episodes if not Quality.frozen(ep.status, ep.location)]
+        if not episodes:
+            return []
+
     found_results = {}
     manual_search_results = []
     multi_results = []
@@ -781,8 +790,7 @@ def search_providers(series_obj, episodes, forced_search=False, down_cur_quality
                         multi_results, single_results = collect_candidates(
                             cache_found_results, cur_provider, multi_results, single_results
                         )
-                        found_eps = itertools.chain(*(result.episodes for result in multi_results + single_results))
-                        needed_eps = [ep for ep in episodes if ep not in found_eps]
+                        needed_eps = _still_needed(episodes, multi_results + single_results, series_obj, False)
 
                 # We only search if we didn't get any useful results from cache
                 if needed_eps:
@@ -794,8 +802,7 @@ def search_providers(series_obj, episodes, forced_search=False, down_cur_quality
                     multi_results, single_results = collect_candidates(
                         found_results, cur_provider, multi_results, single_results
                     )
-                    found_eps = itertools.chain(*(result.episodes for result in multi_results + single_results if result.episodes))
-                    needed_eps = [ep for ep in episodes if ep not in found_eps]
+                    needed_eps = _still_needed(episodes, multi_results + single_results, series_obj, manual_search)
 
             except AuthException as error:
                 log.error(u'Authentication error: {0!r}', error)
@@ -938,6 +945,15 @@ def combine_results(multi_results, single_results):
     """Combine single and multi-episode results, filtering out overlapping results."""
     log.debug(u'Combining single and multi-episode results')
     result_candidates = []
+
+    if app.FREEZE_DOWNLOADED:
+        # Never submit overlapping packs or let a fallback pack displace a preferred single.
+        ranked = sorted(sort_results(multi_results) + single_results,
+                        key=lambda item: Quality.first_grab_rank(item.quality), reverse=True)
+        for candidate in ranked:
+            if not any(ep in selected.episodes for selected in result_candidates for ep in candidate.episodes):
+                result_candidates.append(candidate)
+        return result_candidates
 
     multi_results = sort_results(multi_results)
     for candidate in multi_results:

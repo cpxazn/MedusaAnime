@@ -82,6 +82,7 @@ from medusa.media.banner import ShowBanner
 from medusa.media.fan_art import ShowFanArt
 from medusa.media.network_logo import ShowNetworkLogo
 from medusa.media.poster import ShowPoster
+from medusa.queues.show_queue import DuplicateAddShowException, ShowAlreadyExistsException
 from medusa.search.queue import BacklogQueueItem
 from medusa.show.coming_episodes import ComingEpisodes
 from medusa.show.history import History
@@ -2024,12 +2025,15 @@ class CMD_ShowAddExisting(ApiCall):
         if not self.initial and not self.archive:
             i_quality_id, a_quality_id = Quality.split_quality(int(app.QUALITY_DEFAULT))
 
-        app.show_queue_scheduler.action.addShow(
-            int(indexer), int(self.indexerid), self.location,
-            default_status=app.STATUS_DEFAULT, quality={'allowed': i_quality_id, 'preferred': a_quality_id}, lang=language,
-            season_folders=int(self.season_folders), subtitles=self.subtitles,
-            default_status_after=app.STATUS_DEFAULT_AFTER
-        )
+        try:
+            app.show_queue_scheduler.action.addShow(
+                int(indexer), int(self.indexerid), self.location,
+                default_status=app.STATUS_DEFAULT, quality={'allowed': i_quality_id, 'preferred': a_quality_id}, lang=language,
+                season_folders=int(self.season_folders), subtitles=self.subtitles,
+                default_status_after=app.STATUS_DEFAULT_AFTER
+            )
+        except (DuplicateAddShowException, ShowAlreadyExistsException) as error:
+            return _responds(RESULT_FAILURE, msg=text_type(error))
 
         return _responds(RESULT_SUCCESS, {'name': indexer_name}, '{0} has been queued to be added'.format(indexer_name))
 
@@ -2180,12 +2184,15 @@ class CMD_ShowAddNew(ApiCall):
             else:
                 helpers.chmod_as_parent(show_path)
 
-        app.show_queue_scheduler.action.addShow(
-            int(indexer), int(self.indexerid), show_path, default_status=new_status,
-            quality={'allowed': i_quality_id, 'preferred': a_quality_id},
-            season_folders=int(self.season_folders), lang=self.lang, subtitles=self.subtitles,
-            anime=self.anime, scene=self.scene, default_status_after=default_ep_status_after
-        )
+        try:
+            app.show_queue_scheduler.action.addShow(
+                int(indexer), int(self.indexerid), show_path, default_status=new_status,
+                quality={'allowed': i_quality_id, 'preferred': a_quality_id},
+                season_folders=int(self.season_folders), lang=self.lang, subtitles=self.subtitles,
+                anime=self.anime, scene=self.scene, default_status_after=default_ep_status_after
+            )
+        except (DuplicateAddShowException, ShowAlreadyExistsException) as error:
+            return _responds(RESULT_FAILURE, msg=text_type(error))
 
         return _responds(RESULT_SUCCESS, {'name': indexer_name}, indexer_name + ' has been queued to be added')
 

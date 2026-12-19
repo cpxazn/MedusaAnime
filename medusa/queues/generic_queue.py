@@ -27,7 +27,7 @@ class GenericQueue(object):
         self.max_history = max_history
         self.queue_name = 'QUEUE'
         self.min_priority = 0
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.amActive = False
 
     def pause(self):
@@ -52,6 +52,52 @@ class GenericQueue(object):
             self.queue.append(item)
 
             return item
+
+    def _is_current_item_running(self):
+        """Return True while the current item thread is alive or marked active."""
+        item = self.current_item
+        if item is None:
+            return False
+        alive = False
+        is_alive = getattr(item, 'is_alive', None)
+        if callable(is_alive):
+            alive = bool(is_alive())
+        return bool(alive or getattr(item, 'inProgress', False))
+
+    def queue_length(self):
+        """Get the number of pending queue items (locked)."""
+        with self.lock:
+            return len(self.queue)
+
+    def queue_snapshot(self):
+        """Return a locked snapshot of pending and running queue state."""
+        with self.lock:
+            running = self._is_current_item_running()
+            current_job = None
+            if self.current_item is not None:
+                item = self.current_item
+                start_time = getattr(item, 'start_time', None)
+                current_job = {
+                    'identifier': getattr(item, 'identifier', None),
+                    'name': getattr(item, 'name', None),
+                    'actionId': getattr(item, 'action_id', None),
+                    'inProgress': getattr(item, 'inProgress', False),
+                    'startTime': str(start_time) if start_time else None,
+                }
+
+            oldest_wait = None
+            added_times = [getattr(item, 'added', None) for item in self.queue]
+            added_times = [added for added in added_times if added is not None]
+            if added_times:
+                oldest = min(added_times)
+                oldest_wait = max(0.0, float((datetime.utcnow() - oldest).total_seconds()))
+
+            return {
+                'pending': len(self.queue),
+                'running': running,
+                'currentJob': current_job,
+                'oldestWaitSeconds': oldest_wait,
+            }
 
     def run(self, force=False):
         """
@@ -90,6 +136,7 @@ class GenericQueue(object):
 
                     self.queue.sort(key=cmp_to_key(sorter))
                     if self.queue[0].priority < self.min_priority:
+                        self.amActive = self._is_current_item_running()
                         return
 
                     # launch the queue item in a thread
@@ -101,7 +148,7 @@ class GenericQueue(object):
                     self.current_item.start()
                     fifo(self.history, self.current_item, self.max_history)
 
-        self.amActive = False
+            self.amActive = self._is_current_item_running()
 
 
 class QueueItem(threading.Thread):

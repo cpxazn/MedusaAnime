@@ -141,6 +141,25 @@ def test_refresh_queue_item_logs_rescan_terminology(monkeypatch):
     assert show_queue.ShowQueueActions.REFRESH == queue_item.action_id
 
 
+def test_failed_add_show_allows_fresh_reservation(add_show_job):
+    """A finished failed add must not block a later retry."""
+    job = add_show_job
+    job.api.__getitem__.return_value.seriesname = None
+    queue = show_queue.ShowQueue()
+    queue.current_item = job.item
+
+    job.item.run()
+
+    assert job.item.success is False
+    assert job.item.inProgress is False
+    retry = queue.addShow(
+        INDEXER_TVDBV2, 123, None, default_status=WANTED, default_status_after=SKIPPED
+    )
+    assert retry is not job.item
+    assert retry.identifier != job.item.identifier
+    assert queue.queue == [retry]
+
+
 def test_change_indexer_resolves_stale_tvdb_id(monkeypatch):
     old_show = Mock(
         imdb_id='tt30051064',

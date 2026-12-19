@@ -1,6 +1,7 @@
 # coding=utf-8
 """Tests for medusa/test_should_search.py."""
 from __future__ import unicode_literals
+
 from medusa.common import (ARCHIVED, DOWNLOADED, IGNORED, Quality, SKIPPED,
                            SNATCHED, SNATCHED_BEST, SNATCHED_PROPER, WANTED)
 from medusa.tv import Series
@@ -220,8 +221,9 @@ class TestTVShow(Series):
         'expected': True
     },
 ])
-def test_should_search(p):
-    """Run the test."""
+def test_should_search(p, monkeypatch):
+    """Exercise the legacy upgrade policy."""
+    monkeypatch.setattr('medusa.app.FREEZE_DOWNLOADED', False)
     # Given
     status = p['status']
     quality = p['quality']

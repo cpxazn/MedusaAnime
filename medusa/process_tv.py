@@ -6,12 +6,15 @@ from __future__ import unicode_literals
 
 import logging
 import os
+import re
 import shutil
 import stat
 import threading
 import traceback
 from builtins import object
+from contextlib import contextmanager
 from itertools import chain
+from pathlib import PurePosixPath, PureWindowsPath
 
 
 from medusa import app, db, failed_processor, helpers, notifiers, post_processor, ws
@@ -40,6 +43,108 @@ log.logger.addHandler(logging.NullHandler())
 
 # Queued downloads and synchronous requests can scan overlapping directories.
 _post_process_lock = threading.Lock()
+_WINDOWS_DRIVE_RE = re.compile(r'^[A-Za-z]:')
+
+
+PRIORITY_ROOT = '/data/medusa'
+
+
+@contextmanager
+def _priority_directory(path, resource):
+    """Open every component relative to its verified parent without following links."""
+    if os.name != 'posix' or not path.startswith(PRIORITY_ROOT + '/'):
+        raise ValueError('Outside staging')
+    for part in path[len(PRIORITY_ROOT) + 1:].split('/') + [resource]:
+        if (not ProcessResult._is_valid_single_resource_name(part) or not part.isprintable()
+                or part.startswith(('.', '_FAILED_', '_UNDERSIZED_', '_UNPACK_', '_unpack'))
+                or part in ProcessResult.IGNORED_FOLDERS or part.strip() != part
+                or any(char in part for char in ':*?<>|"')):
+            raise ValueError('Invalid component')
+    if not ProcessResult._is_media_file(os.path.join(path, resource)):
+        raise ValueError('Not a video')
+
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    directory = os.open('/', flags)
+    try:
+        for part in path[1:].split('/'):
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        with os.scandir(directory) as entries:
+            first = next(entries, None)
+            if first is None or first.name != resource or next(entries, None) is not None:
+                raise ValueError('Not a dedicated directory')
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _video_identity(video):
+    if not stat.S_ISREG(video.st_mode) or video.st_nlink != 1 or not video.st_size:
+        raise ValueError('Invalid staging file')
+    return video.st_dev, video.st_ino, video.st_size, video.st_mtime_ns, video.st_ctime_ns
+
+
+def priority_identity(path, resource):
+    """Bind the dedicated staging directory and its only regular video."""
+    with _priority_directory(path, resource) as directory:
+        parent = os.fstat(directory)
+        video = os.stat(resource, dir_fd=directory, follow_symlinks=False)
+        return path, resource, parent.st_dev, parent.st_ino, parent.st_ctime_ns, _video_identity(video)
+
+
+class _PrioritySource:
+    """Pin the authorized input for the entire processor call, including name lookup."""
+
+    def __init__(self, stream, expected):
+        self.stream = stream
+        self.expected = expected
+
+    def verify(self):
+        """Reject both changed bytes on the pinned inode and a redirected pathname."""
+        path, resource = self.expected[:2]
+        if (priority_identity(path, resource) != self.expected
+                or _video_identity(os.fstat(self.stream.fileno())) != self.expected[-1]):
+            raise EpisodePostProcessingFailedException('Priority target changed')
+
+    def verify_copy(self, output):
+        """Compare the pinned output to the pinned input, not just their lengths."""
+        self.verify()
+        self.stream.seek(0)
+        output.seek(0)
+        while True:
+            block = self.stream.read(1024 * 1024)
+            if output.read(1024 * 1024) != block:
+                raise EpisodePostProcessingFailedException('Priority copy differs from input')
+            if not block:
+                break
+        self.verify()
+
+    def copy(self, source, staged):
+        """Never reopen the caller's pathname for the transfer."""
+        if source != os.path.join(*self.expected[:2]):
+            raise EpisodePostProcessingFailedException('Unexpected priority source')
+        self.verify()
+        # Verification must reread the inode, not bytes buffered before publication.
+        output = open(staged, 'x+b', buffering=0)
+        try:
+            shutil.copyfileobj(self.stream, output)
+            output.flush()
+            self.verify()
+            return output  # Replacement owns the original descriptor through rollback.
+        except BaseException:
+            output.close()
+            raise
+
+
+@contextmanager
+def _priority_source(path, resource, expected):
+    with _priority_directory(path, resource) as directory:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(resource, flags, dir_fd=directory), 'rb') as stream:
+            source = _PrioritySource(stream, expected)
+            source.verify()
+            yield source
 
 
 class PostProcessQueueItem(generic_queue.QueueItem):
@@ -47,7 +152,8 @@ class PostProcessQueueItem(generic_queue.QueueItem):
 
     def __init__(self, path=None, info_hash=None, resource_name=None, force=False,
                  is_priority=False, process_method=None, delete_on=False, failed=False,
-                 proc_type='auto', ignore_subs=False, episodes=[], client_type=None, process_single_resource=False):
+                 proc_type='auto', ignore_subs=False, episodes=[], client_type=None, process_single_resource=False,
+                 priority_identity=None):
         """Initialize the class."""
         generic_queue.QueueItem.__init__(self, u'Post Process')
 
@@ -58,6 +164,7 @@ class PostProcessQueueItem(generic_queue.QueueItem):
         self.resource_name = resource_name
         self.force = force
         self.is_priority = is_priority
+        self.priority_identity = priority_identity
         self.delete_on = delete_on
         self.failed = failed
         self.proc_type = proc_type
@@ -157,10 +264,24 @@ class PostProcessQueueItem(generic_queue.QueueItem):
 
     def _process_path(self):
         """Resolve and process the path while holding the shared processing lock."""
+        if self.priority_identity is not None:
+            # Never enter directory selection, extraction, cleanup or failed-download handling.
+            result = ProcessResult(None, 'copy', process_single_resource=True)
+            result.resource_name = self.resource_name
+            result.result = False
+            if (self.is_priority is not True or self.proc_type != 'manual' or self.process_method != 'copy'
+                    or self.failed or self.delete_on
+                    or priority_identity(self.path, self.resource_name) != self.priority_identity):
+                raise ValueError('Priority target changed')
+            result.process_media(self.path, [self.resource_name], self.force, True, self.ignore_subs,
+                                 expected_identity=self.priority_identity)
+            return result
+
         process_results = ProcessResult(
             self.path, self.process_method,
             failed=self.failed, episodes=self.episodes,
-            process_single_resource=self.process_single_resource
+            process_single_resource=self.process_single_resource,
+            client_type=self.client_type
         )
         process_results.process(
             resource_name=self.resource_name,
@@ -176,6 +297,7 @@ class PostProcessQueueItem(generic_queue.QueueItem):
             self.process_single_resource
             and (process_results.failed or not process_results.succeeded)
             and not process_results.postpone_processing
+            and not process_results.postpone_any
         ):
             process_results.process_failed(self.path)
 
@@ -199,12 +321,19 @@ class PostProcessQueueItem(generic_queue.QueueItem):
             # Push an update to any open Web UIs through the WebSocket
             ws.Message('QueueItemUpdate', self.to_json).push()
 
-            if not self.path and self.resource_name:
+            if self.priority_identity is not None:
+                result = self.process_path()
+                self.to_json['output'] = result.output_lines
+                self.success = bool(result.result and result.succeeded and not result.aborted and not result.postpone_any)
+                ws.Message('QueueItemUpdate', self.to_json).push()
+                return
+
+            if not self.path and self.resource_name and self.client_type != 'torrent':
                 # We don't have a path, but do have a resource name. If this is a failed download.
                 # Let's use the TV_DOWNLOAD_DIR as path combined with the resource_name.
                 self.path = app.TV_DOWNLOAD_DIR
 
-            if self.path:
+            if self.path or (self.client_type == 'torrent' and self.failed):
                 output = self.process_path().output_lines
                 if output:
                     self.to_json['output'] = output
@@ -220,6 +349,8 @@ class PostProcessQueueItem(generic_queue.QueueItem):
         # TODO: Remove the catch all exception.
         except Exception:
             self.success = False
+            if self.priority_identity is not None:
+                self.to_json['output'] = ['Priority import failed; verify staging and library before resubmitting.']
             log.debug(traceback.format_exc())
 
 
@@ -286,7 +417,8 @@ class ProcessResult(object):
 
     IGNORED_FOLDERS = ('@eaDir', '#recycle', '.@__thumb',)
 
-    def __init__(self, path, process_method=None, failed=False, episodes=[], process_single_resource=False):
+    def __init__(self, path, process_method=None, failed=False, episodes=[],
+                 process_single_resource=False, client_type=None):
         """
         Initialize ProcessResult object.
 
@@ -298,6 +430,10 @@ class ProcessResult(object):
             Currently only used by the Download Handler.
         """
         self._output = []
+        self._original_input = path
+        self._remapped_input = None
+        self._unsafe_torrent_path = False
+        self.client_type = client_type
         self.input_path = path
         self._input_is_file = bool(self.input_path and os.path.isfile(self.input_path))
         self.process_method = process_method or app.PROCESS_METHOD
@@ -345,10 +481,69 @@ class ProcessResult(object):
         """Return the resolved input file or directory we are going to process."""
         return getattr(self, '_input_path')
 
+    @staticmethod
+    def _is_windows_path(path):
+        """Return whether path uses Windows separators or a drive prefix."""
+        return '\\' in path or bool(_WINDOWS_DRIVE_RE.match(path))
+
+    @staticmethod
+    def _has_traversal_or_null(path):
+        """Return whether a raw path string contains null bytes or dot traversal segments."""
+        if not isinstance(path, str) or '\x00' in path:
+            return True
+        raw_parts = path.replace('\\', '/').split('/')
+        return any(part in ('.', '..') for part in raw_parts)
+
+    @classmethod
+    def _is_unsafe_torrent_path(cls, path):
+        """Return whether any path component is a symlink or contains traversal before normalization."""
+        if not isinstance(path, str) or not path:
+            return False
+        if cls._has_traversal_or_null(path):
+            return True
+        pure_path = PureWindowsPath(path) if cls._is_windows_path(path) else PurePosixPath(path)
+        parts = pure_path.parts
+        if not parts:
+            return True
+        prefix = parts[0]
+        if os.path.islink(prefix):
+            return True
+        for part in parts[1:]:
+            prefix = os.path.join(prefix, part)
+            if os.path.islink(prefix):
+                return True
+        return False
+
+    @classmethod
+    def _extract_mapped_leaf(cls, path):
+        """Extract the final path component without normalizing traversal segments."""
+        if not isinstance(path, str) or not path or cls._has_traversal_or_null(path):
+            return None
+        pure_path = PureWindowsPath(path) if cls._is_windows_path(path) else PurePosixPath(path)
+        parts = pure_path.parts
+        if len(parts) <= 1 and (pure_path.is_absolute() or parts == (pure_path.anchor,)):
+            return None
+        return parts[-1] if parts else None
+
     @input_path.setter
     def input_path(self, path):
         """Resolve the input to a local file or directory."""
+        self._remapped_input = None
+        self._unsafe_torrent_path = False
         resolved_path = None
+        if not path:
+            setattr(self, '_input_path', None)
+            return
+
+        if self.client_type == 'torrent' and self._is_unsafe_torrent_path(path):
+            self._unsafe_torrent_path = True
+            self.log_and_output(
+                'Postponing torrent post-processing due to invalid or symlinked target: {path}',
+                level=logging.WARNING, **{'path': path}
+            )
+            setattr(self, '_input_path', None)
+            return
+
         if os.path.isdir(path):
             self.log_and_output('Processing path: {path}', **{'path': path})
             resolved_path = os.path.realpath(path)
@@ -360,11 +555,25 @@ class ProcessResult(object):
         # If the client and the application are not on the same machine,
         # translate the directory into a network directory
         elif self._is_tv_download_dir(path):
-            resolved_path = os.path.join(
-                app.TV_DOWNLOAD_DIR,
-                os.path.abspath(path).split(os.path.sep)[-1]
-            )
-            self.log_and_output('Trying to use folder: {directory}', level=logging.DEBUG, **{'directory': resolved_path})
+            leaf = self._extract_mapped_leaf(path)
+            if self.client_type == 'torrent':
+                if (not self._is_valid_single_resource_name(leaf)
+                        or self._is_unsafe_torrent_path(app.TV_DOWNLOAD_DIR)):
+                    self._unsafe_torrent_path = True
+                else:
+                    remapped = os.path.join(app.TV_DOWNLOAD_DIR, leaf)
+                    if self._is_unsafe_torrent_path(remapped):
+                        self._unsafe_torrent_path = True
+                    else:
+                        self._remapped_input = remapped
+                        resolved_path = os.path.realpath(remapped) if os.path.exists(remapped) else remapped
+                        self.log_and_output('Trying to use folder: {directory}', level=logging.DEBUG, **{'directory': resolved_path})
+            else:
+                resolved_path = os.path.join(
+                    app.TV_DOWNLOAD_DIR,
+                    leaf if leaf is not None else os.path.abspath(path).split(os.path.sep)[-1]
+                )
+                self.log_and_output('Trying to use folder: {directory}', level=logging.DEBUG, **{'directory': resolved_path})
 
         else:
             self.log_and_output(
@@ -386,10 +595,73 @@ class ProcessResult(object):
         if name:
             self._check_names((name,))
 
+    @staticmethod
+    def _is_valid_single_resource_name(resource):
+        """Return whether a resource is a single safe path component."""
+        if not isinstance(resource, str) or resource in ('', '.', '..'):
+            return False
+        return (os.path.basename(resource) == resource
+                and not any(character in resource for character in ('/', '\\', '\x00')))
+
+    def _has_torrent_symlink(self, path=None):
+        """Return whether any original, remapped, or resolved torrent path component is unsafe."""
+        if self._unsafe_torrent_path:
+            return True
+        candidates = [self._original_input, self._remapped_input, self.input_path, path]
+        if self._remapped_input:
+            candidates.append(app.TV_DOWNLOAD_DIR)
+        for candidate in candidates:
+            if candidate and self._is_unsafe_torrent_path(candidate):
+                return True
+        return False
+
+    def _resolve_torrent_target(self, path):
+        """Resolve a contained existing non-symlink direct torrent target or return (None, security_rejection)."""
+        if not self._is_valid_single_resource_name(self.resource_name) or self.resource_name.lower().endswith('.nzb'):
+            return None, True
+        if self._has_torrent_symlink(path):
+            return None, True
+        if not path:
+            return None, False
+
+        if self._input_is_file or os.path.isfile(path):
+            if os.path.basename(path) != self.resource_name:
+                return None, True
+            if (self._original_input and os.path.isfile(self._original_input)
+                    and os.path.basename(self._original_input) != self.resource_name):
+                return None, True
+            return path, False
+
+        candidate = os.path.join(path, self.resource_name)
+        if os.path.islink(candidate) or self._is_unsafe_torrent_path(candidate):
+            return None, True
+        if not os.path.isdir(path):
+            return None, False
+
+        if os.path.isfile(candidate) or os.path.isdir(candidate):
+            real_parent = os.path.normcase(os.path.realpath(path))
+            real_target = os.path.normcase(os.path.realpath(candidate))
+            try:
+                contained = os.path.normcase(os.path.commonpath((real_parent, real_target))) == real_parent
+            except ValueError:
+                contained = False
+            if not contained or real_target == real_parent:
+                return None, True
+            return candidate, False
+
+        if os.path.lexists(candidate):
+            return None, True
+        return None, False
+
     @property
     def paths(self):
         """Return the paths we are going to try to process."""
         if self.input_path:
+            if self.client_type == 'torrent':
+                target, _ = self._resolve_torrent_target(self.input_path)
+                if target:
+                    yield self.input_path
+                return
             yield self.input_path
             if self.resource_name or self._input_is_file:
                 return
@@ -427,6 +699,12 @@ class ProcessResult(object):
 
     def _get_single_file_resource(self, path):
         """Return a directly supplied file resource, if one exists."""
+        if self.client_type == 'torrent':
+            target, _ = self._resolve_torrent_target(path)
+            if target and os.path.isfile(target):
+                return target
+            return None
+
         if os.path.isfile(path):
             return path
 
@@ -488,10 +766,38 @@ class ProcessResult(object):
                 return self.output
             self.log_and_output('Processing resource: {resource}', level=logging.DEBUG, **{'resource': self.resource_name})
 
+        if self.client_type == 'torrent' and (
+                not self._is_valid_single_resource_name(self.resource_name)
+                or self.resource_name.lower().endswith('.nzb')
+                or self._has_torrent_symlink(self.input_path)):
+            self.result = False
+            self.skipped = True
+            self.postpone_processing = True
+            self.postpone_any = True
+            self.log_and_output(
+                'Postponing torrent post-processing due to invalid or symlinked target: {path} ({resource})',
+                level=logging.WARNING, **{'path': self._original_input, 'resource': self.resource_name})
+            return self.output
+
         if not self.input_path:
             self.result = False
             self.skipped = not self.failed
             return self.output
+
+        if self.client_type == 'torrent':
+            target, security_rejection = self._resolve_torrent_target(self.input_path)
+            if not target:
+                self.result = False
+                if security_rejection or not self.failed:
+                    self.skipped = True
+                    self.postpone_processing = True
+                    self.postpone_any = True
+                else:
+                    self.skipped = False
+                self.log_and_output(
+                    'Torrent target unavailable for path: {path}, resource: {resource}',
+                    level=logging.WARNING, **{'path': self.input_path, 'resource': self.resource_name})
+                return self.output
 
         if app.POSTPONE_IF_NO_SUBS:
             self.log_and_output("Feature 'postpone post-processing if no subtitle available' is enabled.")
@@ -537,7 +843,12 @@ class ProcessResult(object):
                     continue
                 self.process_files(dir_path, force=force, is_priority=is_priority,
                                    ignore_subs=ignore_subs)
-                self._clean_up(dir_path, proc_type, delete=delete_on)
+                # A file selection never owns its parent. Recursive manual deletion
+                # is reserved for successful, explicit whole-directory requests.
+                if self.result and self.succeeded and not (self.failed or self.postpone_any):
+                    whole_directory = not (resource_path or self._input_is_file or self.resource_name or
+                                           self.process_single_resource)
+                    self._clean_up(dir_path, proc_type, delete=delete_on and whole_directory)
                 # Keep track if processed anything.
                 processed_items = True
 
@@ -623,6 +934,11 @@ class ProcessResult(object):
         :return: True if the directory is valid for processing, otherwise False
         :rtype: Boolean
         """
+        if self.client_type == 'torrent':
+            target, _ = self._resolve_torrent_target(path)
+            if not target:
+                return False
+
         selected_path = resource_path or path
         if not resource_path and self.resource_name:
             directory = os.path.join(path, self.resource_name)
@@ -665,10 +981,15 @@ class ProcessResult(object):
 
         for root, dirs, files in os.walk(selected_path):
             for subfolder in dirs:
+                if self.client_type == 'torrent' and os.path.islink(os.path.join(root, subfolder)):
+                    continue
                 if not self._is_valid_folder(os.path.join(root, subfolder)):
                     return False
             for each_file in files:
-                if self._is_media_file(os.path.join(root, each_file)) or helpers.is_rar_file(each_file):
+                file_path = os.path.join(root, each_file)
+                if self.client_type == 'torrent' and os.path.islink(file_path):
+                    continue
+                if self._is_media_file(file_path) or helpers.is_rar_file(each_file):
                     return True
             # Stop at first subdirectories if post-processing path
             if self.input_path == selected_path:
@@ -702,6 +1023,27 @@ class ProcessResult(object):
 
     def _get_files(self, path):
         """Return the path to a folder and its contents as a tuple."""
+        if self.client_type == 'torrent':
+            target, _ = self._resolve_torrent_target(path)
+            if not target:
+                self.log_and_output(
+                    'Could not get a valid torrent path or file for processing. path: [{path}], resource: [{resource}]',
+                    level=logging.DEBUG,
+                    **{'path': path, 'resource': self.resource_name})
+                return
+            if os.path.isfile(target):
+                yield os.path.dirname(target), [os.path.basename(target)]
+                return
+            for root, dirs, files in os.walk(target, topdown=False):
+                safe_files = [
+                    filename for filename in sorted(files)
+                    if not os.path.islink(os.path.join(root, filename))
+                ]
+                if safe_files:
+                    yield root, safe_files
+                del dirs  # unused variable
+            return
+
         if os.path.isfile(path):
             yield os.path.dirname(path), [os.path.basename(path)]
             return
@@ -1104,7 +1446,7 @@ class ProcessResult(object):
                 return False
         return True
 
-    def process_media(self, path, video_files, force=False, is_priority=None, ignore_subs=False):
+    def process_media(self, path, video_files, force=False, is_priority=None, ignore_subs=False, expected_identity=None):
         """
         Postprocess media files.
 
@@ -1126,6 +1468,7 @@ class ProcessResult(object):
                 self.log_and_output('Skipping already processed file: {video}', level=logging.DEBUG, **{'video': video})
                 continue
 
+            processor = None
             try:
                 processor = post_processor.PostProcessor(file_path, self.resource_name,
                                                          self.process_method, is_priority)
@@ -1136,10 +1479,14 @@ class ProcessResult(object):
                             f'Postponing processing for file path {file_path} and resource {self.resource_name}'
                         )
 
-                self.result = processor.process()
+                if expected_identity is None:
+                    self.result = processor.process()
+                else:
+                    with _priority_source(path, video, expected_identity) as source:
+                        processor.priority_source = source
+                        self.result = processor.process()
                 process_fail_message = ''
             except EpisodePostProcessingFailedException as error:
-                processor = None
                 self.result = False
                 process_fail_message = ex(error)
             except EpisodePostProcessingAbortException as error:
@@ -1171,7 +1518,10 @@ class ProcessResult(object):
                 self.missed_files.append('{0}: Processing failed: {1}'.format(file_path, process_fail_message))
                 self.succeeded = False
 
-                if not self.process_single_resource:
+                if getattr(processor, 'installing', False) is True:
+                    self.postpone_any = self.postpone_processing = True
+                    continue
+                if not self.process_single_resource and not self.postpone_any:
                     # If this PostprocessQueueItem wasn't started through the download handler
                     # or apiv2 we want to fail the media item right here.
                     self.process_failed(path, resource_name=video)
@@ -1207,20 +1557,47 @@ class ProcessResult(object):
                                 'Continuing the post-processing of this file: {video}', **{'video': video})
         return True
 
+    def _failed_file(self, path, resource):
+        """Identify a single local entry; a folder name is not a file manifest."""
+        if not path or not isinstance(resource, str) or not resource or resource in ('.', '..'):
+            return None
+        if any(char in resource for char in ('/', '\\', '\x00', ':')) or resource.lower().endswith('.nzb'):
+            return None
+        # input_path may already have followed a link or translated a remote path.
+        if not self._original_input or not os.path.exists(self._original_input):
+            return None
+        for entry in (self._original_input, path):
+            if os.path.normcase(os.path.abspath(entry)) != os.path.normcase(os.path.realpath(entry)):
+                return None
+        if self._input_is_file:
+            if os.path.basename(path) != resource:
+                return None
+            candidate = path
+        else:
+            candidate = os.path.join(path, resource)
+        try:
+            info = os.lstat(candidate)
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return candidate, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
     def process_failed(self, path, resource_name=None):
         """Process a download that did not complete correctly."""
-        if not app.USE_FAILED_DOWNLOADS:
+        if not app.USE_FAILED_DOWNLOADS or self.postpone_any:
             return
 
         if self._input_is_file:
             # A failed direct file must not expand cleanup to its containing folder.
             path = self.input_path
-        if not self._can_clean_up(path, recursive=True, resource_name=resource_name):
-            return
         resource_name = resource_name or self.resource_name
-        if not resource_name and self._input_is_file:
+        if not resource_name and self._input_is_file and path:
             resource_name = os.path.basename(path)
+        if path and not self._can_clean_up(path, recursive=True, resource_name=resource_name):
+            return
 
+        target = self._failed_file(path, resource_name) if app.DELETE_FAILED else None
         try:
             processor = failed_processor.FailedProcessor(
                 path, resource_name, self.episodes
@@ -1236,9 +1613,12 @@ class ProcessResult(object):
         if processor:
             self._output.append(processor.output)
 
-        if app.DELETE_FAILED and failure_handled:
-            if self.delete_folder(path, check_empty=False):
-                self.log_and_output('Deleted folder: {path}', level=logging.DEBUG, **{'path': path})
+        if app.DELETE_FAILED and failure_handled and target and target == self._failed_file(path, resource_name):
+            try:
+                os.unlink(target[0])
+                self.log_and_output('Deleted failed file: {path}', level=logging.DEBUG, **{'path': target[0]})
+            except OSError as error:
+                self.log_and_output('Keeping failed file: {error}', level=logging.WARNING, **{'error': ex(error)})
 
         if failure_handled:
             self.log_and_output('Failed Download Processing succeeded: {resource}, {path}', **{'resource': self.resource_name, 'path': path})

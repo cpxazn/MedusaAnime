@@ -20,7 +20,10 @@ from __future__ import unicode_literals
 
 import datetime
 import logging
+import math
+import os
 from builtins import object
+from contextlib import contextmanager
 from enum import Enum
 from uuid import uuid4
 
@@ -90,6 +93,7 @@ class ClientStatus(ConstsBitwize):
         self.progress = 0
         self.destination = ''
         self.resource = ''
+        self.resource_from_fallback = False
 
         # Overwrite the default set status using a string.
         if status_string:
@@ -108,6 +112,14 @@ class ClientStatus(ConstsBitwize):
 class DownloadHandler(object):
     """Download handler checker class."""
 
+    # Class-level defaults so partially constructed handlers (e.g. via
+    # object.__new__ in tests) still enter a status cycle safely.
+    _status_cycle_active = False
+    _status_snapshot = None
+    _status_snapshot_client = None
+    _status_snapshot_config = None
+    _torrent_setup_config = None
+
     def __init__(self):
         """Initialize the class."""
         self.name = 'DOWNLOADHANDLER'
@@ -116,6 +128,10 @@ class DownloadHandler(object):
         self.forced = False
         self.queueTime = str(datetime.datetime.utcnow())
         self.identifier = str(uuid4())
+        self._status_cycle_active = False
+        self._status_snapshot = None
+        self._status_snapshot_client = None
+        self._status_snapshot_config = None
 
     @property
     def _to_json(self):
@@ -176,6 +192,113 @@ class DownloadHandler(object):
         self.main_db_con.action('UPDATE history set client_status = ? WHERE info_hash = ? AND resource = ?',
                                 [status.status, history_row['info_hash'], history_row['resource']])
 
+    @contextmanager
+    def _status_cycle(self):
+        """Share one client snapshot across every phase of a download-handler cycle.
+
+        The snapshot is held only for the duration of the cycle and never stored
+        on a client instance, so it cannot leak outside the cycle or to a thread
+        reading the same client concurrently.
+        """
+        top_level = not self._status_cycle_active
+        if top_level:
+            self._status_cycle_active = True
+            self._reset_status_snapshot()
+        try:
+            yield
+        finally:
+            if top_level:
+                self._status_cycle_active = False
+                self._reset_status_snapshot()
+
+    def _reset_status_snapshot(self):
+        """Drop the cycle snapshot so no stale data can leak between cycles."""
+        self._status_snapshot = None
+        self._status_snapshot_client = None
+        self._status_snapshot_config = None
+        self._torrent_setup_config = None
+
+    @staticmethod
+    def _torrent_settings():
+        """Capture selection and account before login. Never log the returned values."""
+        return (app.USE_TORRENTS, app.TORRENT_METHOD, app.TORRENT_HOST,
+                app.TORRENT_USERNAME, app.TORRENT_PASSWORD, app.TORRENT_VERIFY_CERT, app.TORRENT_PATH)
+
+    @staticmethod
+    def _client_config_key(client):
+        """Return a stable configuration identity (never logged) for a client instance."""
+        method = getattr(type(client), 'status_config_key', None)
+        if callable(method):
+            try:
+                return method(client)
+            except Exception:
+                return None
+        name = getattr(client, 'name', None)
+        host = getattr(client, 'host', None)
+        return (
+            name if isinstance(name, str) else None,
+            host if isinstance(host, str) else None,
+        )
+
+    @staticmethod
+    def _uses_status_snapshot(client):
+        """Return whether a client offers a cycle snapshot plus per-hash confirmation."""
+        return (callable(getattr(client, 'build_status_snapshot', None)) and
+                callable(getattr(client, 'confirm_status', None)))
+
+    def _get_client_status(self, client, info_hash):
+        """Return a non-authoritative status: cycle snapshot for qBittorrent, fresh otherwise.
+
+        Clients without snapshot support (SABnzbd, nzbget, other torrent clients)
+        keep fresh reads: the handler caches nothing for them. A snapshot is
+        bound to one client instance and one configuration; any drift between
+        reads abandons the decision instead of mixing snapshots or hosts.
+        """
+        if not self._uses_status_snapshot(client):
+            return client.get_status(info_hash)
+
+        if self._status_snapshot_client is None:
+            # Pin before I/O. A bound client with no snapshot means the first
+            # read failed: do not retry or rebind until the next cycle.
+            self._status_snapshot_client = client
+            self._status_snapshot_config = self._client_config_key(client)
+            self._check_snapshot_identity(client)
+            snapshot = client.build_status_snapshot()
+            self._check_snapshot_identity(client)
+            self._status_snapshot = snapshot
+
+        self._check_snapshot_identity(client)
+        if self._status_snapshot is None:
+            raise DownloadClientConnectionException('No trusted snapshot for this cycle.')
+        status = client.get_status(info_hash, snapshot=self._status_snapshot)
+        self._check_snapshot_identity(client)
+        return status
+
+    def _check_snapshot_identity(self, client):
+        if (self._status_snapshot_client is not client or self._status_snapshot_config is None
+                or (self._torrent_setup_config is not None and self._torrent_settings() != self._torrent_setup_config)
+                or self._client_config_key(client) != self._status_snapshot_config):
+            self._status_snapshot = None
+            raise DownloadClientConnectionException('Download client configuration changed during cycle.')
+
+    def _confirm_client_status(self, client, info_hash, status):
+        """Re-confirm exactly one hash immediately before an authoritative action.
+
+        Snapshot clients with an active cycle snapshot must re-confirm this hash;
+        one confirmation never extends to any other row. Clients already served
+        by fresh reads need no second read: the fresh status is the strongest
+        evidence available to them.
+        """
+        if not self._uses_status_snapshot(client):
+            return status
+        self._check_snapshot_identity(client)
+        if self._status_snapshot is None:
+            raise DownloadClientConnectionException('No trusted snapshot for confirmation.')
+        try:
+            return client.confirm_status(info_hash)
+        finally:
+            self._check_snapshot_identity(client)
+
     def _update_status(self, client):
         """Update status (in db) with current state on client."""
         excluded = [
@@ -187,88 +310,153 @@ class DownloadHandler(object):
         ]
 
         client_type = 'torrent' if isinstance(client, GenericClient) else 'nzb'
-        for history_result in self._get_history_results_from_db(client, exclude_status=excluded):
-            try:
-                status = client.get_status(history_result['info_hash'])
-            except DownloadClientConnectionException as error:
-                log.warning('The client cannot be reached or authentication is failing.'
-                            '\nError: {error}', {'error': error})
-                continue
+        with self._status_cycle():
+            for history_result in self._get_history_results_from_db(client, exclude_status=excluded):
+                try:
+                    status = self._get_client_status(client, history_result['info_hash'])
+                except DownloadClientConnectionException as error:
+                    log.warning('The client cannot be reached or authentication is failing.'
+                                '\nError: {error}', {'error': error})
+                    continue
 
-            if not status:
-                continue
+                if not status:
+                    continue
 
-            log.debug(
-                'Found {client_type} on {client} with info_hash {info_hash}',
-                {
-                    'client_type': client_type,
-                    'client': app.TORRENT_METHOD if client_type == 'torrent' else app.NZB_METHOD,
-                    'info_hash': history_result['info_hash']
-                }
-            )
-            if history_result['client_status'] != status.status:
-                self.save_status_to_history(history_result, status)
+                log.debug(
+                    'Found {client_type} on {client} with info_hash {info_hash}',
+                    {
+                        'client_type': client_type,
+                        'client': app.TORRENT_METHOD if client_type == 'torrent' else app.NZB_METHOD,
+                        'info_hash': history_result['info_hash']
+                    }
+                )
+                if history_result['client_status'] != status.status:
+                    self.save_status_to_history(history_result, status)
 
     def _check_postprocess(self, client):
         """Check the history table for ready available downlaods, that need to be post-processed."""
         client_type = 'torrent' if isinstance(client, GenericClient) else 'nzb'
 
-        for history_result in self._get_history_results_from_db(
-            client,
-            include_status=[
-                ClientStatusEnum.COMPLETED.value,
-                ClientStatusEnum.FAILED.value,
-                ClientStatusEnum.SEEDED.value,
-                ClientStatusEnum.COMPLETED.value | ClientStatusEnum.SEEDED.value,
-                ClientStatusEnum.COMPLETED.value | ClientStatusEnum.PAUSED.value,
-                ClientStatusEnum.COMPLETED.value | ClientStatusEnum.SEEDED.value | ClientStatusEnum.PAUSED.value,
-            ],
-        ):
-            try:
-                status = client.get_status(history_result['info_hash'])
-            except DownloadClientConnectionException as error:
-                log.warning('The client cannot be reached or authentication is failing.'
-                            '\nAbandon check postprocess. error: {error}', {'error': error})
-                continue
+        with self._status_cycle():
+            for history_result in self._get_history_results_from_db(
+                client,
+                include_status=[
+                    ClientStatusEnum.COMPLETED.value,
+                    ClientStatusEnum.FAILED.value,
+                    ClientStatusEnum.SEEDED.value,
+                    ClientStatusEnum.COMPLETED.value | ClientStatusEnum.SEEDED.value,
+                    ClientStatusEnum.COMPLETED.value | ClientStatusEnum.PAUSED.value,
+                    ClientStatusEnum.COMPLETED.value | ClientStatusEnum.SEEDED.value | ClientStatusEnum.PAUSED.value,
+                ],
+            ):
+                try:
+                    status = self._get_client_status(client, history_result['info_hash'])
+                    if not status:
+                        continue
 
-            if not status:
-                continue
+                    # Re-confirm this exact hash before enqueuing work for its files.
+                    status = self._confirm_client_status(client, history_result['info_hash'], status)
+                    if not status:
+                        continue
 
-            # A task can resume checking/downloading after its history was marked
-            # complete. Use the current state before touching its files.
-            failed = ClientStatusEnum.FAILED in status
-            if not failed and not status.download_finished:
-                continue
+                    # A task can resume checking/downloading after its history was marked
+                    # complete. Use the current state before touching its files.
+                    failed = ClientStatusEnum.FAILED in status
+                    if not failed and not status.download_finished:
+                        continue
 
-            log.debug(
-                'Sending postprocess job for {client_type} with info_hash: {info_hash}'
-                '\nstatus: {status}\nclient: {client}'
-                '\ndestination: {destination}\nresource: {resource}',
-                {
-                    'client_type': client_type,
-                    'info_hash': history_result['info_hash'],
-                    'status': status,
-                    'client': app.TORRENT_METHOD if client_type == 'torrent' else app.NZB_METHOD,
-                    'destination': status.destination,
-                    'resource': status.resource or history_result['resource']
-                }
-            )
+                    log.debug(
+                        'Sending postprocess job for {client_type} with info_hash: {info_hash}'
+                        '\nstatus: {status}\nclient: {client}'
+                        '\ndestination: {destination}\nresource: {resource}',
+                        {
+                            'client_type': client_type,
+                            'info_hash': history_result['info_hash'],
+                            'status': status,
+                            'client': app.TORRENT_METHOD if client_type == 'torrent' else app.NZB_METHOD,
+                            'destination': status.destination,
+                            'resource': status.resource or history_result['resource']
+                        }
+                    )
 
-            if not status.destination and not status.resource and history_result['resource']:
-                # We didn't get a destination, because probably it failed to start a download.
-                # For example when it already failed to get the nzb. But we have a resource name from the snatch.
-                # We'll use this, so that we can finish the postprocessing and possible failed download handling.
-                status.resource = history_result['resource']
+                    resource = self._resolve_postprocess_resource(
+                        status, history_result, failed=failed, client_type=client_type)
+                    if not resource:
+                        log.warning('Not starting postprocessing for info_hash {info_hash}, need a resource name.',
+                                    {'info_hash': history_result['info_hash']})
+                        continue
 
-            if not status.destination and not status.resource:
-                log.warning('Not starting postprocessing for info_hash {info_hash}, need a destination path.',
-                            {'info_hash': history_result['info_hash']})
-                continue
+                    self._postprocess(
+                        status.destination, history_result['info_hash'], resource,
+                        failed=failed, client_type=client_type
+                    )
+                except DownloadClientConnectionException as error:
+                    log.warning('The client cannot be reached or authentication is failing.'
+                                '\nAbandon check postprocess. error: {error}', {'error': error})
+                    continue
 
-            self._postprocess(
-                status.destination, history_result['info_hash'], status.resource,
-                failed=failed, client_type=client_type
-            )
+    @staticmethod
+    def _is_valid_resource_name(resource):
+        """Return whether the resource is a single path component."""
+        if not isinstance(resource, str) or resource in ('', '.', '..'):
+            return False
+        return (os.path.basename(resource) == resource
+                and not any(character in resource for character in ('/', '\\', '\0')))
+
+    @staticmethod
+    def _history_resource(history_result):
+        """Return the history resource field if available."""
+        try:
+            return history_result['resource']
+        except (KeyError, IndexError, TypeError):
+            return None
+
+    def _resolve_postprocess_resource(self, status, history_result, failed=False, client_type=None):
+        """Return a scoped resource name, or None when processing must be postponed."""
+        history_resource = self._history_resource(history_result)
+        if status.resource:
+            if not self._is_valid_resource_name(status.resource):
+                log.warning(
+                    'Not starting postprocessing for info_hash {info_hash}, invalid resource {resource}.',
+                    {'info_hash': history_result['info_hash'], 'resource': status.resource})
+                return None
+            if client_type == 'torrent' and status.resource.lower().endswith('.nzb'):
+                log.warning(
+                    'Not starting postprocessing for info_hash {info_hash}, invalid torrent resource {resource}.',
+                    {'info_hash': history_result['info_hash'], 'resource': status.resource})
+                return None
+            if getattr(status, 'resource_from_fallback', False) and history_resource and status.resource != history_resource:
+                log.warning(
+                    'Not starting postprocessing for info_hash {info_hash}, resource {resource} '
+                    'does not match history resource {history_resource}.',
+                    {'info_hash': history_result['info_hash'], 'resource': status.resource,
+                     'history_resource': history_resource})
+                return None
+            if status.destination and (
+                    os.path.islink(status.destination)
+                    or os.path.islink(os.path.join(status.destination, status.resource))):
+                log.warning(
+                    'Not starting postprocessing for info_hash {info_hash}, symlink target rejected for {resource}.',
+                    {'info_hash': history_result['info_hash'], 'resource': status.resource})
+                return None
+            return status.resource
+
+        if failed and not status.destination:
+            if not history_resource:
+                return ''
+            if not self._is_valid_resource_name(history_resource):
+                log.warning(
+                    'Not starting postprocessing for info_hash {info_hash}, invalid history resource {resource}.',
+                    {'info_hash': history_result['info_hash'], 'resource': history_resource})
+                return None
+            if client_type == 'torrent' and history_resource.lower().endswith('.nzb'):
+                log.warning(
+                    'Not starting postprocessing for info_hash {info_hash}, invalid torrent resource {resource}.',
+                    {'info_hash': history_result['info_hash'], 'resource': history_resource})
+                return None
+            return history_resource
+
+        return None
 
     def _check_torrent_ratio(self, client):
         """Perform configured action after seed ratio reached (or by configuration)."""
@@ -287,69 +475,99 @@ class DownloadHandler(object):
         from medusa.providers import get_provider_class
         from medusa.providers.generic_provider import GenericProvider
 
-        for history_result in self._get_history_results_from_db(
-            client, include_status=include,
-        ):
-            provider_id = GenericProvider.make_id(history_result['provider'])
-            provider = get_provider_class(provider_id)
-            if not provider:
-                log.debug('Skip provider {provider} with id: {provider_id}',
-                          {'provider': history_result['provider'], 'provider_id': provider_id})
-                continue
+        with self._status_cycle():
+            for history_result in self._get_history_results_from_db(
+                client, include_status=include,
+            ):
+                provider_id = GenericProvider.make_id(history_result['provider'])
+                provider = get_provider_class(provider_id)
+                if not provider:
+                    log.debug('Skip provider {provider} with id: {provider_id}',
+                              {'provider': history_result['provider'], 'provider_id': provider_id})
+                    continue
 
-            provider_ratio = -1 if provider.ratio == '' else provider.ratio
-            try:
-                desired_ratio = provider_ratio if provider_ratio > -1 else app.TORRENT_SEED_RATIO
-            except TypeError:
-                log.warning('could not get provider ratio {ratio} for provider {provider}', {
-                    'ratio': provider_ratio, 'provider': provider_id
-                })
-                desired_ratio = app.TORRENT_SEED_RATIO
+                action, ratio, default_ratio = app.TORRENT_SEED_ACTION, provider.ratio, app.TORRENT_SEED_RATIO
+                provider_ratio = -1 if ratio == '' else ratio
+                try:
+                    desired_ratio = provider_ratio if provider_ratio > -1 else default_ratio
+                except TypeError:
+                    log.warning('could not get provider ratio {ratio} for provider {provider}', {
+                        'ratio': provider_ratio, 'provider': provider_id
+                    })
+                    desired_ratio = default_ratio
 
-            if desired_ratio == -1:
-                # Not sure if this option is of use.
-                continue
+                if desired_ratio == -1:
+                    # Not sure if this option is of use.
+                    continue
 
-            info_hash = history_result['info_hash']
-            try:
-                status = client.get_status(info_hash)
-            except DownloadClientConnectionException as error:
-                log.warning('The client cannot be reached or authentication is failing.'
-                            '\nAbandon check torrent ratio. error: {error}', {'error': error})
-                continue
+                info_hash = history_result['info_hash']
+                try:
+                    status = self._get_client_status(client, info_hash)
+                    if not status or not status.download_finished:
+                        continue
 
-            if not status or not status.download_finished:
-                continue
+                    if (isinstance(status.ratio, bool)
+                            or not isinstance(status.ratio, (int, float))
+                            or not math.isfinite(status.ratio)
+                            or status.ratio < 0):
+                        log.warning('Invalid ratio {ratio} reported for torrent {info_hash} on {client}.',
+                                    {'ratio': status.ratio, 'info_hash': info_hash, 'client': client.name})
+                        continue
 
-            action_after_seeding = desired_ratio * 1.0 > 0.0
-            if status.ratio < desired_ratio * action_after_seeding:
-                continue
+                    action_after_seeding = desired_ratio * 1.0 > 0.0
+                    if status.ratio < desired_ratio * action_after_seeding:
+                        continue
+                except DownloadClientConnectionException as error:
+                    log.warning('The client cannot be reached or authentication is failing.'
+                                '\nAbandon check torrent ratio. error: {error}', {'error': error})
+                    continue
 
-            if not action_after_seeding:
-                log.debug('Action after seeding disabled')
+                if action not in ('remove', 'pause', 'remove_with_data'):
+                    log.debug('Invalid action {action}', {'action': action})
+                    continue
 
-            action = app.TORRENT_SEED_ACTION
-            log.debug(
-                'Ratio of ({ratio}) reached for torrent {info_hash}, starting action: {action}.',
-                {'ratio': status.ratio, 'info_hash': info_hash, 'action': action}
-            )
-            if action == 'remove':
-                result = client.remove_torrent(info_hash)
-            elif action == 'pause':
-                result = client.pause_torrent(info_hash)
-            elif action == 'remove_with_data':
-                result = client.remove_torrent_data(info_hash)
-            else:
-                log.debug('Invalid action {action}', {'action': action})
-                continue
+                # Re-confirm this exact hash immediately before mutating the client.
+                # A snapshot (shared or stale) never authorizes a seed action.
+                try:
+                    status = self._confirm_client_status(client, info_hash, status)
+                    if not status or not status.download_finished:
+                        continue
+                    if (isinstance(status.ratio, bool)
+                            or not isinstance(status.ratio, (int, float))
+                            or not math.isfinite(status.ratio)
+                            or status.ratio < 0):
+                        log.warning('Invalid ratio {ratio} reported for torrent {info_hash} on {client}.',
+                                    {'ratio': status.ratio, 'info_hash': info_hash, 'client': client.name})
+                        continue
+                    if status.ratio < desired_ratio * action_after_seeding:
+                        continue
+                except DownloadClientConnectionException as error:
+                    log.warning('The client cannot be reached or authentication is failing.'
+                                '\nAbandon check torrent ratio. error: {error}', {'error': error})
+                    continue
 
-            # rTorrent can return integer zero on success.
-            if result is False or result is None:
-                log.warning('Seed action {action} failed for torrent {info_hash} on {client}.',
-                            {'action': action, 'info_hash': info_hash, 'client': client.name})
-                continue
+                log.debug(
+                    'Ratio of ({ratio}) reached for torrent {info_hash}, starting action: {action}.',
+                    {'ratio': status.ratio, 'info_hash': info_hash, 'action': action}
+                )
+                current_provider = get_provider_class(provider_id)
+                if (not current_provider or action != app.TORRENT_SEED_ACTION
+                        or ratio != current_provider.ratio or default_ratio != app.TORRENT_SEED_RATIO):
+                    continue
+                if action == 'remove':
+                    result = client.remove_torrent(info_hash)
+                elif action == 'pause':
+                    result = client.pause_torrent(info_hash)
+                else:
+                    result = client.remove_torrent_data(info_hash)
 
-            self.save_status_to_history(history_result, ClientStatus(status_string='SeededAction'))
+                # rTorrent can return integer zero on success.
+                if result is False or result is None:
+                    log.warning('Seed action {action} failed for torrent {info_hash} on {client}.',
+                                {'action': action, 'info_hash': info_hash, 'client': client.name})
+                    continue
+
+                self.save_status_to_history(history_result, ClientStatus(status_string='SeededAction'))
 
     def _postprocess(self, path, info_hash, resource_name, failed=False, client_type=None):
         """Queue a postprocess action.
@@ -385,15 +603,31 @@ class DownloadHandler(object):
             failed=failed, episodes=episodes, client_type=client_type,
             process_single_resource=True
         )
-        app.post_processor_queue_scheduler.action.add_item(queue_item)
+        try:
+            app.post_processor_queue_scheduler.action.add_item(queue_item)
+        except ValueError as error:
+            log.debug(
+                'Skipping postprocess queue item for path {path} resource {resource}: {error}',
+                {'path': path, 'resource': resource_name, 'error': error}
+            )
 
     def _clean(self, client):
         """Update status in the history table for torrents/nzb's that can't be located anymore."""
         client_type = 'torrent' if isinstance(client, GenericClient) else 'nzb'
 
-        for history_result in self._get_history_results_from_db(client):
-            try:
-                if not client.get_status(history_result['info_hash']):
+        with self._status_cycle():
+            for history_result in self._get_history_results_from_db(client):
+                try:
+                    status = self._get_client_status(client, history_result['info_hash'])
+                    if status:
+                        continue
+
+                    # A miss in the shared snapshot proves nothing: retire only
+                    # when this hash's own fresh check confirms its absence.
+                    # Unknown state raises and never retires.
+                    if self._confirm_client_status(client, history_result['info_hash'], None):
+                        continue
+
                     log.debug(
                         'Cannot find {client_type} on {client} with info_hash {info_hash}'
                         'Adding status Removed, to prevent from future processing.',
@@ -406,9 +640,9 @@ class DownloadHandler(object):
                     new_status = ClientStatus(int(history_result['client_status']))
                     new_status.add_status_string('Removed')
                     self.save_status_to_history(history_result, new_status)
-            except DownloadClientConnectionException as error:
-                log.warning('The client cannot be reached or authentication is failing.'
-                            '\nAbandon cleanup. error: {error}', {'error': error})
+                except DownloadClientConnectionException as error:
+                    log.warning('The client cannot be reached or authentication is failing.'
+                                '\nAbandon cleanup. error: {error}', {'error': error})
 
     def run(self, force=False):
         """Start the Download Handler Thread."""
@@ -421,12 +655,18 @@ class DownloadHandler(object):
         ws.Message('QueueItemUpdate', self._to_json).push()
 
         try:
-            if app.USE_TORRENTS and app.TORRENT_METHOD != 'blackhole':
-                torrent_client = torrent.get_client_class(app.TORRENT_METHOD)()
-                self._update_status(torrent_client)
-                self._check_postprocess(torrent_client)
-                self._check_torrent_ratio(torrent_client)
-                self._clean(torrent_client)
+            settings = self._torrent_settings()
+            enabled, method = settings[:2]
+            if enabled and method != 'blackhole':
+                torrent_client = torrent.get_client_class(method)()
+                with self._status_cycle():
+                    self._torrent_setup_config = settings
+                    if self._torrent_settings() != settings:
+                        raise DownloadClientConnectionException('Torrent settings changed during client setup.')
+                    self._update_status(torrent_client)
+                    self._check_postprocess(torrent_client)
+                    self._check_torrent_ratio(torrent_client)
+                    self._clean(torrent_client)
         except NotImplementedError:
             log.warning('Feature not currently implemented for this torrent client({torrent_client})',
                         torrent_client=app.TORRENT_METHOD)
@@ -439,9 +679,10 @@ class DownloadHandler(object):
         try:
             if app.USE_NZBS and app.NZB_METHOD != 'blackhole':
                 nzb_client = sab if app.NZB_METHOD == 'sabnzbd' else nzbget
-                self._update_status(nzb_client)
-                self._check_postprocess(nzb_client)
-                self._clean(nzb_client)
+                with self._status_cycle():
+                    self._update_status(nzb_client)
+                    self._check_postprocess(nzb_client)
+                    self._clean(nzb_client)
         except NotImplementedError:
             log.warning('Feature not currently implemented for this torrent client({torrent_client})',
                         torrent_client=app.TORRENT_METHOD)

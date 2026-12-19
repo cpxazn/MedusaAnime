@@ -17,7 +17,7 @@ from medusa.common import (
 )
 from medusa.helper.common import episode_num, sanitize_filename, try_int
 from medusa.indexers.api import indexerApi
-from medusa.indexers.exceptions import IndexerException, IndexerUnavailable
+from medusa.indexers.exceptions import IndexerShowNotFound
 from medusa.indexers.utils import reverse_mappings
 from medusa.logger.adapters.style import BraceAdapter
 from medusa.network_timezones import app_timezone
@@ -40,11 +40,25 @@ class InternalHandler(BaseRequestHandler):
     """Internal data request handler."""
 
     @staticmethod
-    def _safe_error_text(error):
-        """Return a text representation for exceptions and message values."""
-        if isinstance(error, bytes):
-            return ensure_text(error)
-        return text_type(error)
+    def _versioned_search_entry(indexer_api, indexer_id, show_id, show, existing):
+        """Map one raw indexer show to named fields for responseVersion=2."""
+        show_url_template = indexer_api.config['show_url']
+        url = show_url_template.format(show_id)
+        if '{' not in show_url_template:
+            # Legacy templates are prefixes; the show id is appended, not formatted in.
+            url = url + text_type(show_id)
+        return {
+            'indexer': indexer_api.name,
+            'indexerId': indexer_id,
+            'url': url,
+            'id': show_id,
+            'seriesName': show.get('seriesname'),
+            'firstAired': show.get('firstaired') or 'N/A',
+            'network': show.get('network') or 'N/A',
+            'overview': show.get('overview') or '',
+            'sanitizedTitle': sanitize_filename(show['seriesname']),
+            'existingShow': ({'indexerName': existing[0], 'seriesId': existing[1]} if existing else None),
+        }
 
     #: resource name
     name = 'internal'
@@ -218,6 +232,13 @@ class InternalHandler(BaseRequestHandler):
         if not language or language == 'null':
             language = app.INDEXER_DEFAULT_LANGUAGE
 
+        response_version_arg = self.get_argument('responseVersion', '').strip()
+        response_version = 1
+        if response_version_arg and response_version_arg.lower() != 'null':
+            response_version = try_int(response_version_arg)
+            if response_version not in (1, 2):
+                return self._bad_request('Unsupported responseVersion: use 1 or 2.')
+
         search_terms = [query]
 
         # If search term ends with what looks like a year, enclose it in ()
@@ -244,31 +265,13 @@ class InternalHandler(BaseRequestHandler):
 
             try:
                 indexer_api = indexer_instance.indexer(**custom_api_params)
-            except IndexerException as msg:
-                log.info('Could not initialize indexer {indexer}: {error}',
-                         {'indexer': indexer_instance.name, 'error': msg})
+            except Exception:
+                # Upstream exceptions can include authenticated URLs and headers.
+                log.info('Indexer initialization failed: {0}', indexer_instance.name)
                 failed_indexers[indexer] = {
                     'indexerId': indexer,
                     'indexerName': indexer_instance.name,
-                    'error': self._safe_error_text(msg)
-                }
-                continue
-            except IndexerUnavailable as msg:
-                log.info('Could not initialize indexer {indexer}: {error}',
-                         {'indexer': indexer_instance.name, 'error': msg})
-                failed_indexers[indexer] = {
-                    'indexerId': indexer,
-                    'indexerName': indexer_instance.name,
-                    'error': self._safe_error_text(msg)
-                }
-                continue
-            except Exception as error:
-                log.info('Unexpected error while initializing indexer {indexer}: {error!r}',
-                         {'indexer': indexer_instance.name, 'error': error})
-                failed_indexers[indexer] = {
-                    'indexerId': indexer,
-                    'indexerName': indexer_instance.name,
-                    'error': self._safe_error_text(error)
+                    'error': 'Indexer initialization failed'
                 }
                 continue
 
@@ -279,22 +282,20 @@ class InternalHandler(BaseRequestHandler):
                 try:
                     # Preserve the indexer's ranking when alternate queries repeat a show.
                     for show in indexer_api[search_term]:
-                        shows.setdefault(int(show['id']), show)
-                except IndexerException as error:
-                    log.info('Error searching for show. term(s): {terms} indexer: {indexer} error: {error}',
-                             {'terms': search_terms, 'indexer': indexer_api.name, 'error': error})
+                        raw_id = show['id']
+                        if (not re.fullmatch(r'[0-9]+', text_type(raw_id)) or int(raw_id) <= 0 or
+                                not isinstance(show['seriesname'], text_type) or not show['seriesname'].strip()):
+                            raise ValueError('Invalid indexer match')
+                        shows.setdefault(int(raw_id), show)
+                except IndexerShowNotFound:
+                    # BaseIndexer._get_series signals a successful empty query this way.
+                    continue
+                except Exception:
+                    log.info('Indexer search failed: {0}', indexer_api.name)
                     failed_indexers[indexer] = {
                         'indexerId': indexer,
                         'indexerName': indexer_api.name,
-                        'error': self._safe_error_text(error)
-                    }
-                except Exception as error:
-                    log.error('Internal Error searching for show. term(s): {terms} indexer: {indexer} error: {error}',
-                              {'terms': search_terms, 'indexer': indexer_api.name, 'error': error})
-                    failed_indexers[indexer] = {
-                        'indexerId': indexer,
-                        'indexerName': indexer_api.name,
-                        'error': self._safe_error_text(error)
+                        'error': 'Indexer search failed'
                     }
 
         # Get all possible show ids
@@ -309,6 +310,11 @@ class InternalHandler(BaseRequestHandler):
         for indexer, shows in iteritems(results):
             indexer_api = indexerApi(indexer)
             for show_id, show in iteritems(shows):
+                existing = all_show_ids.get((indexer, show_id), False)
+                if response_version == 2:
+                    final_results.append(
+                        self._versioned_search_entry(indexer_api, indexer, show_id, show, existing))
+                    continue
                 final_results.append((
                     indexer_api.name,
                     indexer,
@@ -318,15 +324,19 @@ class InternalHandler(BaseRequestHandler):
                     show['firstaired'] or 'N/A',
                     show.get('network', '') or 'N/A',
                     sanitize_filename(show['seriesname']),
-                    all_show_ids.get((indexer, show_id), False)
+                    existing
                 ))
 
         language_id = indexerApi().config['langabbv_to_id'][language]
         data = {
             'results': final_results,
             'languageId': language_id,
-            'failedIndexers': list(failed_indexers.values())
         }
+        if response_version == 2 or failed_indexers:
+            data['failedIndexers'] = list(failed_indexers.values())
+        if response_version == 2:
+            data['responseVersion'] = 2
+            data['partialFailure'] = bool(failed_indexers)
         return self._ok(data=data)
 
     def resource_check_for_existing_folder(self):

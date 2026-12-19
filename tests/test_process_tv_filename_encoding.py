@@ -179,6 +179,7 @@ def test_valid_unicode_keeps_normal_success_and_cleanup(processing, force):
     processing.failed.assert_not_called()
     assert result.succeeded is True
     assert result.postpone_any is False
-    assert not directory.exists()
+    # The mock does not move the video; cleanup cannot recursively remove its parent.
+    assert directory.is_dir() and video.read_bytes() == b'video'
     assert processing.select.call_count == (0 if force else 1)
     result.output.encode('utf-8')

@@ -19,12 +19,14 @@ import socket
 import ssl
 import stat
 import struct
+import threading
 import time
 import traceback
 import uuid
 import zipfile
 from builtins import chr
 from builtins import str
+from contextlib import contextmanager
 from itertools import cycle
 from pathlib import Path
 from xml.etree import ElementTree
@@ -569,10 +571,33 @@ def rename_ep_file(cur_path, new_path, old_path_length=0):
                   {'old': cur_path, 'new': new_path, 'error': msg})
         return False
 
-    # clean up any old folders that are empty
-    delete_empty_folders(os.path.dirname(cur_path))
+    # Defer redundant per-file os.walk sweeps when running inside a rename batch.
+    cleanup_dirs = getattr(_BATCH_CLEANUP_DIRS, 'dirs', None)
+    cur_dir = os.path.dirname(cur_path)
+    if cleanup_dirs is not None:
+        cleanup_dirs.add(cur_dir)
+    else:
+        delete_empty_folders(cur_dir)
 
     return True
+
+
+_BATCH_CLEANUP_DIRS = threading.local()
+
+
+@contextmanager
+def defer_empty_folder_cleanup():
+    """Collect source directories across a batch to clean empty folders once at the end."""
+    previous = getattr(_BATCH_CLEANUP_DIRS, 'dirs', None)
+    dirs = set() if previous is None else previous
+    _BATCH_CLEANUP_DIRS.dirs = dirs
+    try:
+        yield dirs
+    finally:
+        _BATCH_CLEANUP_DIRS.dirs = previous
+        if previous is None:
+            for directory in sorted(dirs, key=len, reverse=True):
+                delete_empty_folders(directory)
 
 
 def delete_empty_folders(top_dir, keep_dir=None):

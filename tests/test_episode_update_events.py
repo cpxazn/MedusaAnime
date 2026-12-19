@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import threading
+from pathlib import Path
 
 from medusa import app, db, post_processor, ws
 from medusa.common import DOWNLOADED, Quality, SKIPPED, SNATCHED, UNAIRED, WANTED
@@ -48,6 +49,7 @@ def make_episode(show_slug, season, episode_number, status=SKIPPED):
     episode.series.name = 'Example Show'
     episode.season = season
     episode.episode = episode_number
+    episode.location = ''
     episode.slug = 's{0:02d}e{1:02d}'.format(season, episode_number)
     episode.status = status
     episode.lock = threading.RLock()
@@ -290,3 +292,258 @@ def test_postprocessing_does_not_publish_unsaved_downloads(recorded_events, post
         database.mass_action.assert_not_called()
 
     assert events == []
+
+
+@pytest.fixture
+def replacement(postprocessor_factory, recorded_events, monkeypatch):
+    """Use real file operations for an upgrade of a shared episode path."""
+    processor, episodes = postprocessor_factory(2)
+    for name in ('_delete', 'post_process_action'):
+        monkeypatch.setattr(processor, name, getattr(PostProcessor, name).__get__(processor))
+    monkeypatch.setattr(app, 'MOVE_ASSOCIATED_FILES', True)
+    monkeypatch.setattr(app, 'SUBTITLES_DIR', '')
+    monkeypatch.setattr(app, 'SYS_ENCODING', 'utf-8')
+    monkeypatch.setattr(app, 'ALLOWED_EXTENSIONS', ['srt', '.srt'])
+    episodes[0].series.indexer = 1
+    episodes[0].series.series_id = 123
+    recorded_events[1].select.return_value = [
+        dict(indexer=1, showid=123, season=1, episode=number) for number in (1, 2)
+    ]
+    old = Path(episodes[0].series._location) / processor.file_name
+    old.write_bytes(b'original')
+    old.with_suffix('.en.srt').write_bytes(b'old subs')
+    source = Path(processor.file_path)
+    source.with_suffix('.en.srt').write_bytes(b'new subs')
+    for episode in episodes:
+        episode.location = str(old)
+    return processor, episodes, old, source
+
+
+@pytest.mark.parametrize('failure', ['locked', 'directory', 'no_space', 'short', 'db', 'no_commit', 'publish'])
+def test_upgrade_preserves_library_on_failure(replacement, recorded_events, monkeypatch, failure):
+    """Both old media and incoming files must remain recoverable."""
+    processor, episodes, old, source = replacement
+    events, database = recorded_events
+    if failure == 'locked':
+        post_processor.helpers.is_file_locked.return_value = True
+    elif failure == 'directory':
+        monkeypatch.setattr(post_processor.helpers, 'make_dirs', lambda path: False)
+    elif failure == 'no_space':
+        def full(src, dst):
+            Path(dst).write_bytes(b'partial')
+            raise OSError(28, 'disk full')
+        monkeypatch.setattr(post_processor.helpers, 'copy_file', full)
+    elif failure == 'short':
+        monkeypatch.setattr(post_processor.helpers, 'copy_file', lambda src, dst: Path(dst).write_bytes(b'x'))
+    elif failure == 'db':
+        processor.process_method = 'move'
+        database.mass_action.side_effect = OSError('db failed')
+    elif failure == 'no_commit':
+        database.mass_action.side_effect = lambda *a, **kw: []
+    else:
+        replace = os.replace
+
+        def fail_sidecar(src, dst):
+            if str(dst).endswith('.en.srt'):
+                raise PermissionError('publish failed')
+            replace(src, dst)
+        monkeypatch.setattr(os, 'replace', fail_sidecar)
+    try:
+        assert processor.process() is False
+    except (EpisodePostProcessingFailedException, OSError):
+        pass
+    assert old.read_bytes() == b'original'
+    assert old.with_suffix('.en.srt').read_bytes() == b'old subs'
+    assert source.stat().st_size == 1024
+    assert source.with_suffix('.en.srt').read_bytes() == b'new subs'
+    assert all(ep.status == SNATCHED and ep.location == str(old) for ep in episodes)
+    assert not events
+    post_processor.history.log_download.assert_not_called()
+
+
+@pytest.mark.parametrize('method', ['move', 'copy', 'hardlink'])
+def test_upgrade_publishes_before_retiring_sources(replacement, recorded_events, method):
+    """A verified move must not consume input until SQL succeeds."""
+    processor, episodes, old, source = replacement
+    processor.process_method = method
+    events, database = recorded_events
+    commit = database.mass_action.side_effect
+
+    def committing(queries, **kwargs):
+        assert old.read_bytes() == source.read_bytes()
+        assert old.with_suffix('.en.srt').read_bytes() == b'new subs'
+        return commit(queries)
+
+    database.mass_action.side_effect = committing
+    assert processor.process() is True
+    assert source.exists() == (method != 'move')
+    assert old.stat().st_size == 1024
+    assert all(ep.status == DOWNLOADED for ep in episodes)
+    assert len(list(old.parent.iterdir())) == 2
+    assert events[0] == ('commit', 2)
+
+
+def test_upgrade_backup_survives_interruption(tmp_path):
+    """Stop after publication but before SQL, without normal context unwinding."""
+    from medusa.episode_replacement import Replacement
+
+    original = tmp_path / 'episode.mkv'
+    original.write_bytes(b'old')
+    source = tmp_path / 'source.mkv'
+    source.write_bytes(b'new')
+    upgrade = Replacement([str(original)])
+    upgrade.stage(str(source), str(original), shutil.copyfile, 'move')
+    upgrade.publish()
+    backups = list(tmp_path.glob('.medusa-upgrade-*/episode.mkv.bak'))
+    assert len(backups) == 1 and backups[0].read_bytes() == b'old'
+    assert original.read_bytes() == source.read_bytes() == b'new'
+    upgrade.__exit__(None, None, None)
+    assert original.read_bytes() == b'old'
+
+
+def test_upgrade_new_name_rolls_back_and_retries(replacement, recorded_events, monkeypatch):
+    """No retired old path or leftover new media after a failed name change."""
+    processor, episodes, old, source = replacement
+    monkeypatch.setattr(app, 'RENAME_EPISODES', True)
+    episodes[0].proper_path.return_value = 'renamed'
+    new = old.with_name('renamed.mkv')
+    _, database = recorded_events
+    database.mass_action.side_effect = lambda *args, **kwargs: []
+    assert processor.process() is False
+    assert not new.exists() and not new.with_suffix('.en.srt').exists()
+    assert old.read_bytes() == b'original'
+    database.mass_action.side_effect = lambda queries, **kwargs: [[] for _ in queries]
+    assert processor.process() is True
+    assert new.read_bytes() == source.read_bytes()
+    assert not old.exists()
+    assert all(ep.location == str(new) for ep in episodes)
+
+
+@pytest.mark.parametrize('existing', [False, True])
+def test_upgrade_rollback_respects_new_writer(tmp_path, existing):
+    from medusa.episode_replacement import Replacement
+
+    target = tmp_path / 'episode.mkv'
+    if existing:
+        target.write_bytes(b'original')
+    source = tmp_path / 'download.mkv'
+    source.write_bytes(b'upgrade')
+    with Replacement([str(target)] if existing else []) as upgrade:
+        upgrade.stage(str(source), str(target), shutil.copyfile, 'copy')
+        upgrade.publish()
+        target.write_bytes(b'unrelated later update')
+    assert target.read_bytes() == b'unrelated later update'
+    if existing:
+        assert next(tmp_path.glob('.medusa-upgrade-*/episode.mkv.bak')).read_bytes() == b'original'
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX mode bits')
+@pytest.mark.parametrize('method', ['copy', 'move', 'hardlink', 'keeplink'])
+def test_upgrade_modes(replacement, recorded_events, method):
+    processor, _, old, source = replacement
+    old.parent.chmod(0o775)
+    source.chmod(0o644)
+    processor.process_method = method
+    recorded_events[1].mass_action.side_effect = lambda queries, **kwargs: [[] for _ in queries]
+    assert processor.process()
+    expected = 0o644 if method in ('hardlink', 'keeplink') else 0o664
+    assert old.stat().st_mode & 0o777 == expected
+    if source.exists():
+        assert source.stat().st_mode & 0o777 == 0o644
+
+
+def test_upgrade_rejects_partial_ownership(replacement, recorded_events):
+    processor, episodes, old, source = replacement
+    episodes[0].related_episodes = []
+    with pytest.raises(EpisodePostProcessingFailedException, match='ownership'):
+        processor.process()
+    assert old.read_bytes() == b'original'
+    assert source.exists()
+    recorded_events[1].mass_action.assert_not_called()
+
+
+@pytest.mark.parametrize('single', [False, True])
+def test_upgrade_failure_not_a_bad_download(replacement, monkeypatch, single):
+    from medusa import process_tv
+
+    processor, _, old, source = replacement
+    monkeypatch.setattr(post_processor.helpers, 'is_file_locked', lambda *args: True)
+    monkeypatch.setattr(post_processor, 'PostProcessor', Mock(return_value=processor, DOESNT_EXIST=-1))
+    result = process_tv.ProcessResult(str(source.parent), process_single_resource=single)
+    result.process_failed = Mock()
+    result.process_media(str(source.parent), [source.name], force=True)
+    assert result.postpone_any and not result.succeeded
+    result.process_failed.assert_not_called()
+    assert source.exists() and old.read_bytes() == b'original'
+    if not single:
+        bad = source.with_name('bad.mkv')
+        bad.touch()
+        processor.installing = False
+        monkeypatch.setattr(processor, 'process', Mock(side_effect=EpisodePostProcessingFailedException('bad file')))
+        result.process_media(str(source.parent), [bad.name], force=True)
+        result.process_failed.assert_not_called()
+
+
+@pytest.mark.parametrize('conflict', ['replaced', 'removed'])
+def test_upgrade_commit_conflict_retains_inputs(replacement, recorded_events, conflict):
+    processor, _, old, source = replacement
+    processor.process_method = 'move'
+
+    def commit(queries, **kwargs):
+        old.unlink()
+        if conflict == 'replaced':
+            old.write_bytes(b'other writer')
+        return [[] for _ in queries]
+
+    recorded_events[1].mass_action.side_effect = commit
+    with pytest.raises(EpisodePostProcessingFailedException, match='changed'):
+        processor.process()
+    assert source.stat().st_size == 1024
+    assert source.with_suffix('.en.srt').read_bytes() == b'new subs'
+    if conflict == 'replaced':
+        assert old.read_bytes() == b'other writer'
+    assert next(old.parent.glob('.medusa-upgrade-*/' + old.name + '.bak')).read_bytes() == b'original'
+
+
+@pytest.mark.parametrize('pending', [True, False])
+def test_freeze_survives_history_and_explicit_upgrade(replacement, recorded_events, monkeypatch, pending):
+    from medusa.common import SNATCHED_BEST
+
+    monkeypatch.setattr(app, 'FREEZE_DOWNLOADED', True, raising=False)
+    processor, episodes, old, source = replacement
+    commit = recorded_events[1].mass_action.side_effect
+    recorded_events[1].mass_action.side_effect = lambda queries, **kwargs: commit(queries)
+    processor.is_priority = False
+    processor.in_history = True
+    processor.manually_searched = True
+    processor.is_proper = True
+    processor._find_info.return_value = (episodes[0].series, 1, [1, 2], Quality.FULLHDWEBDL, -1)
+    for ep in episodes:
+        ep.status = SNATCHED_BEST if pending else DOWNLOADED
+        ep.quality = Quality.HDWEBDL
+    with pytest.raises(EpisodePostProcessingFailedException, match='frozen'):
+        processor.process()
+    assert old.read_bytes() == b'original' and source.exists()
+    recorded_events[1].mass_action.assert_not_called()
+    processor.is_priority = True
+    assert processor.process()
+    assert old.read_bytes() == source.read_bytes()
+    assert all(ep.status == DOWNLOADED and ep.quality == Quality.FULLHDWEBDL for ep in episodes)
+    processor.is_priority = False
+    with pytest.raises(EpisodePostProcessingFailedException, match='frozen'):
+        processor.process()
+
+
+def test_frozen_related_episode_preserves_pending_input(replacement, monkeypatch):
+    from medusa import process_tv
+
+    processor, episodes, old, source = replacement
+    processor.is_priority = False
+    episodes[0].location = ''
+    monkeypatch.setattr(post_processor, 'PostProcessor', Mock(return_value=processor))
+    result = process_tv.ProcessResult(str(source.parent), process_single_resource=False)
+    result.process_failed = Mock()
+    result.process_media(str(source.parent), [source.name], force=True)
+    assert result.postpone_any and not result.succeeded
+    result.process_failed.assert_not_called()
+    assert source.exists() and old.read_bytes() == b'original'

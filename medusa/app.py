@@ -242,6 +242,7 @@ class MedusaApp(object):
         self.METADATA_PLEX = []
 
         self.QUALITY_DEFAULT = None
+        self.FREEZE_DOWNLOADED = True
         self.STATUS_DEFAULT = None
         self.STATUS_DEFAULT_AFTER = None
         self.SEASON_FOLDERS_DEFAULT = True

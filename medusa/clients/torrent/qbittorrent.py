@@ -5,8 +5,10 @@
 from __future__ import unicode_literals
 
 import logging
+import math
 import os
-from os.path import basename
+import re
+from pathlib import PurePosixPath, PureWindowsPath
 
 from medusa import app
 from medusa.clients.torrent.generic import GenericClient
@@ -18,13 +20,16 @@ from requests.auth import HTTPDigestAuth
 from requests.compat import urljoin
 from requests.exceptions import RequestException
 
-import ttl_cache
-
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
 
 # qBittorrent 5.0 reports Web API 2.11.2 and replaces pause/resume with stop/start.
 QBITTORRENT_START_STOP_API = (2, 11, 2)
+_INFO_HASH_RE = re.compile(r'(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})', re.ASCII)
+_WINDOWS_DRIVE_RE = re.compile(r'^[A-Za-z]:')
+_UPLOAD_COMPLETE_STATES = (
+    'uploading', 'queuedUP', 'checkingUP', 'forcedUP', 'stalledUP', 'pausedUP', 'stoppedUP'
+)
 
 
 class APIUnavailableError(Exception):
@@ -334,15 +339,81 @@ class QBittorrentAPI(GenericClient):
         """
         return self._remove(info_hash, from_disk=True)
 
-    @ttl_cache(60.0)
+    def status_config_key(self):
+        """Return the combined client-instance and app configuration identity for status reads.
+
+        Includes credentials so edits invalidate status decisions. Never include
+        this value in a log message.
+        """
+        return (
+            getattr(self, 'host', None),
+            getattr(self, 'username', None),
+            getattr(self, 'password', None),
+            getattr(self, 'api', None),
+            getattr(self, 'torrent_path', None),
+            app.USE_TORRENTS,
+            app.TORRENT_METHOD,
+            bool(getattr(app, 'TORRENT_VERIFY_CERT', False)),
+            getattr(app, 'TORRENT_HOST', None),
+            getattr(app, 'TORRENT_USERNAME', None),
+            getattr(app, 'TORRENT_PASSWORD', None),
+        )
+
+    @classmethod
+    def _index_torrents(cls, torrents):
+        """Index a validated snapshot by lowercase info hash, rejecting ambiguous identities."""
+        index = {}
+        for torrent in torrents:
+            key = torrent['hash'].lower()
+            if key in index:
+                raise DownloadClientConnectionException('Duplicate qBittorrent torrent identity in response.')
+            index[key] = torrent
+        return index
+
+    def _local_get_json(self, url, params, config):
+        """GET and parse JSON using a response that is local to this request.
+
+        Never reads the shared self.response attribute, so an interleaved client
+        call cannot change the payload the caller looks up. Any transport error,
+        unexpected status, invalid payload or configuration drift raised between
+        the request and its use yields DownloadClientConnectionException (unknown).
+        """
+        try:
+            response = self.session.request(
+                'get', url, params=params, cookies=self.session.cookies, timeout=60,
+                verify=self.verify if app.TORRENT_VERIFY_CERT else False
+            )
+        except RequestException as error:
+            raise DownloadClientConnectionException('Error while fetching torrent. Error: {0}'.format(error))
+
+        status_code = getattr(response, 'status_code', None)
+        if status_code != 200:
+            log.warning('Unexpected HTTP status {status} while fetching torrents.', {'status': status_code})
+            raise DownloadClientConnectionException(
+                'Unexpected HTTP status {0} while fetching torrents.'.format(status_code))
+        try:
+            payload = response.json()
+        except (AttributeError, TypeError, ValueError) as error:
+            raise DownloadClientConnectionException(
+                'Invalid response while fetching torrents. Error: {0}'.format(error)) from error
+
+        if self.status_config_key() != config:
+            raise DownloadClientConnectionException('Configuration changed while fetching torrents.')
+        return payload
+
     def _get_torrents(self, filter=None, category=None, sort=None):
-        """Get all torrents from qbittorrent api."""
-        params = {}
+        """Fetch the complete torrent list afresh.
+
+        Nothing is cached on the client: callers own any snapshot lifetime, so a
+        snapshot can never outlive the caller's cycle or leak between threads.
+        """
+        config = self.status_config_key()
         if not self.api:
             raise DownloadClientConnectionException('Error while fetching torrent. Not authenticated.')
 
+        params = {}
         if self.api >= (2, 0, 0):
-            self.url = urljoin(self.host, 'api/v2/torrents/info')
+            url = urljoin(self.host, 'api/v2/torrents/info')
             if filter:
                 params['filter'] = filter
             if category:
@@ -350,27 +421,172 @@ class QBittorrentAPI(GenericClient):
             if sort:
                 params['sort'] = sort
         else:
-            self.url = urljoin(self.host, 'json/torrents')
+            url = urljoin(self.host, 'json/torrents')
 
+        return self._validate_torrents(self._local_get_json(url, params, config))
+
+    def build_status_snapshot(self):
+        """Return a fresh {lowercase info hash: torrent record} snapshot for the caller's cycle.
+
+        The snapshot is non-authoritative: a miss never proves removal, and only
+        confirm_status() may authorize a destructive decision. The caller must
+        discard the snapshot when its cycle ends.
+        """
+        return self._index_torrents(self._get_torrents())
+
+    def confirm_status(self, info_hash):
+        """Confirm the current state of one torrent immediately before an authoritative action.
+
+        Returns a ClientStatus when the hash is present, None when its absence is
+        confirmed, and raises DownloadClientConnectionException when the state is
+        unknown. WebAPI v2 uses a hash-scoped torrents/info query; rows that are
+        unrelated to the requested hash never count as proof of absence. Older
+        APIs have no hash filter and use a safe fresh full read instead.
+        """
+        if not self.api:
+            raise DownloadClientConnectionException('Error while fetching torrent. Not authenticated.')
+        if not isinstance(info_hash, str) or not _INFO_HASH_RE.fullmatch(info_hash):
+            raise DownloadClientConnectionException('Cannot confirm status of a malformed torrent hash.')
+
+        torrent = None
+        if self.api >= (2, 0, 0):
+            config = self.status_config_key()
+            payload = self._local_get_json(
+                urljoin(self.host, 'api/v2/torrents/info'), {'hashes': info_hash.lower()}, config)
+            rows = self._validate_torrents(payload)
+            if not rows:
+                # Complete hash-scoped result: confirmed absent.
+                return
+            exact = [row for row in rows if row['hash'].lower() == info_hash.lower()]
+            if len(exact) > 1:
+                raise DownloadClientConnectionException('Duplicate qBittorrent torrent identity in response.')
+            if exact:
+                torrent = exact[0]
+            else:
+                # The response ignored hash scoping. Unrelated filtered rows are
+                # not evidence of absence: use a fresh complete snapshot instead.
+                torrent = self._torrent_properties(info_hash)
+        else:
+            # Older API: no hash filter available, fresh full read fallback.
+            torrent = self._torrent_properties(info_hash)
+
+        if not torrent:
+            return
+        return self._status_from_torrent(torrent, info_hash)
+
+    def _validate_torrents(self, torrents):
+        """Return a complete torrent snapshot, rejecting malformed or partial responses."""
+        if not isinstance(torrents, list) or not all(
+                isinstance(torrent, dict)
+                and isinstance(torrent.get('hash'), str)
+                and _INFO_HASH_RE.fullmatch(torrent['hash'])
+                for torrent in torrents):
+            raise DownloadClientConnectionException('Incomplete response while fetching torrents.')
+        seen = set()
+        for row in torrents:
+            identity = row['hash'].lower()
+            if identity in seen:
+                raise DownloadClientConnectionException('Duplicate qBittorrent torrent identity in response.')
+            seen.add(identity)
+            self._status_from_torrent(row, identity, log_status=False)
+        return torrents
+
+    @staticmethod
+    def _is_windows_path(path):
+        """Return whether path uses Windows separators or a drive prefix."""
+        return '\\' in path or bool(_WINDOWS_DRIVE_RE.match(path))
+
+    @classmethod
+    def _parse_path_parts(cls, path, allow_trailing_sep=False, require_absolute=False):
+        """Validate path segments and return (is_windows, parts)."""
+        if not isinstance(path, str) or not path or '\0' in path:
+            raise ValueError('Invalid path')
+        if not allow_trailing_sep and path.endswith(('/', '\\')):
+            raise ValueError('Trailing separator in path')
+        raw_parts = path.replace('\\', '/').split('/')
+        if any(part in ('.', '..') for part in raw_parts):
+            raise ValueError('Path traversal segment in path')
+        is_windows = cls._is_windows_path(path)
+        pure_path = PureWindowsPath(path) if is_windows else PurePosixPath(path)
+        if require_absolute and not pure_path.is_absolute():
+            raise ValueError('Relative path is not allowed')
+        if not pure_path.parts:
+            raise ValueError('Empty path parts')
+        return is_windows, pure_path.parts
+
+    @staticmethod
+    def _parse_finite_float(value, field_name):
+        """Parse a finite non-boolean numeric value."""
+        if value is None or isinstance(value, bool):
+            raise ValueError('Invalid {0}'.format(field_name))
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError('Non-finite {0}'.format(field_name))
+        return number
+
+    @classmethod
+    def _torrent_resource_with_source(cls, torrent, save_path=None):
+        """Return (resource_name, from_fallback) scoped to save_path."""
+        if save_path is None:
+            save_path = torrent.get('save_path')
         try:
-            if not self._request(method='get', params=params, cookies=self.session.cookies):
-                log.warning('Error while fetching torrents.')
-                return []
-        except RequestException as error:
-            raise DownloadClientConnectionException(f'Error while fetching torrent. Error: {error}')
+            save_is_windows, save_parts = cls._parse_path_parts(
+                save_path, allow_trailing_sep=True, require_absolute=True)
+        except ValueError as error:
+            raise DownloadClientConnectionException(
+                'Invalid qBittorrent save path. Error: {0}'.format(error)) from error
 
-        return self.response.json()
+        content_path = torrent.get('content_path')
+        if content_path is not None and content_path != '':
+            try:
+                content_is_windows, content_parts = cls._parse_path_parts(
+                    content_path, allow_trailing_sep=False, require_absolute=True)
+            except ValueError as error:
+                raise DownloadClientConnectionException(
+                    'Invalid qBittorrent torrent resource path. Error: {0}'.format(error)) from error
+            if content_is_windows != save_is_windows:
+                raise DownloadClientConnectionException('Mismatched qBittorrent path style.')
+            if len(content_parts) != len(save_parts) + 1:
+                raise DownloadClientConnectionException('Uncontained qBittorrent torrent resource path.')
+            if save_is_windows:
+                prefix_matches = [part.lower() for part in content_parts[:-1]] == [part.lower() for part in save_parts]
+            else:
+                prefix_matches = content_parts[:-1] == save_parts
+            if not prefix_matches:
+                raise DownloadClientConnectionException('Uncontained qBittorrent torrent resource path.')
+            resource = content_parts[-1]
+            if resource in ('.', '..') or any(character in resource for character in ('/', '\\', '\0')):
+                raise DownloadClientConnectionException('Invalid qBittorrent torrent resource path.')
+            return resource, False
 
-    def _torrent_properties(self, info_hash):
-        """Get torrent properties."""
+        name = torrent.get('name')
+        if name is None or name == '':
+            return '', False
+        if not isinstance(name, str) or name in ('.', '..') or any(
+                character in name for character in ('/', '\\', '\0')):
+            raise DownloadClientConnectionException('Invalid qBittorrent torrent resource name.')
+        return name, True
+
+    @classmethod
+    def _torrent_resource(cls, torrent, save_path=None):
+        """Return a safe single-component resource name for the current torrent."""
+        return cls._torrent_resource_with_source(torrent, save_path=save_path)[0]
+
+    def _torrent_properties(self, info_hash, snapshot=None):
+        """Return the torrent record for info_hash from a snapshot or a fresh full read."""
+        if not isinstance(info_hash, str) or not info_hash:
+            return
+        if snapshot is not None:
+            return snapshot.get(info_hash.lower())
+
         torrent_list = self._get_torrents()
         if not torrent_list:
             log.debug('Could not get any torrent from qbittorrent api.')
             return
 
-        for torrent in torrent_list:
-            if torrent['hash'].lower() == info_hash.lower():
-                return torrent
+        torrent = self._index_torrents(torrent_list).get(info_hash.lower())
+        if torrent is not None:
+            return torrent
 
         log.debug('Could not locate torrent with {hash} status.', {'hash': info_hash})
 
@@ -426,51 +642,99 @@ class QBittorrentAPI(GenericClient):
 
         return get_status.progress
 
-    def get_status(self, info_hash):
-        """Return torrent status."""
-        torrent = self._torrent_properties(info_hash)
+    def get_status(self, info_hash, snapshot=None):
+        """Return torrent status, resolved from a cycle snapshot when one is supplied."""
+        torrent = self._torrent_properties(info_hash, snapshot=snapshot)
         if not torrent:
             return
 
+        return self._status_from_torrent(torrent, info_hash)
+
+    def _status_from_torrent(self, torrent, info_hash, log_status=True):
+        """Build a ClientStatus from one torrent record."""
         client_status = ClientStatus()
-        if torrent['state'] in ('downloading', 'checkingDL', 'forcedDL', 'metaDL', 'queuedDL'):
+        try:
+            state = torrent['state']
+            if not isinstance(state, str) or not state.strip():
+                raise ValueError('Invalid torrent state')
+            destination = torrent['save_path']
+            self._parse_path_parts(destination, allow_trailing_sep=True, require_absolute=True)
+
+            # Store ratio (API may return numbers as strings depending on client/proxy)
+            ratio = self._parse_finite_float(torrent['ratio'], 'ratio')
+            if ratio < 0:
+                raise ValueError('Negative torrent ratio')
+
+            # Store progress. Prefer the API progress field (0.0-1.0); fall back to downloaded/size.
+            # Coerce to float: some qBittorrent setups return these fields as strings.
+            if torrent.get('progress') is not None:
+                progress_ratio = self._parse_finite_float(torrent['progress'], 'progress')
+                if not 0.0 <= progress_ratio <= 1.0:
+                    raise ValueError('Torrent progress out of range')
+                progress = int(progress_ratio * 100)
+                complete_progress = progress_ratio == 1.0
+            else:
+                raw_size = torrent['size']
+                raw_downloaded = torrent['downloaded']
+                size = self._parse_finite_float(raw_size, 'size')
+                downloaded = self._parse_finite_float(raw_downloaded, 'downloaded')
+                if size < 0 or downloaded < 0:
+                    raise ValueError('Negative torrent size or downloaded')
+                if size == 0:
+                    if downloaded > 0:
+                        raise ValueError('Downloaded bytes exceed zero torrent size')
+                    progress = 0
+                    complete_progress = False
+                else:
+                    if downloaded > size:
+                        raise ValueError('Downloaded bytes exceed torrent size')
+                    progress = int(downloaded / size * 100)
+                    if (isinstance(raw_size, int) and not isinstance(raw_size, bool)
+                            and isinstance(raw_downloaded, int) and not isinstance(raw_downloaded, bool)):
+                        complete_progress = raw_downloaded == raw_size
+                    else:
+                        complete_progress = downloaded == size
+
+            if state in _UPLOAD_COMPLETE_STATES and (not complete_progress or progress < 100):
+                raise ValueError(
+                    'Contradictory qBittorrent upload state [{0}] with incomplete progress'.format(state)
+                )
+
+            resource, from_fallback = self._torrent_resource_with_source(torrent, save_path=destination)
+        except DownloadClientConnectionException:
+            raise
+        except (AttributeError, KeyError, OverflowError, TypeError, ValueError) as error:
+            raise DownloadClientConnectionException(
+                'Incomplete data for qBittorrent torrent {0}. Error: {1}'.format(info_hash, error)) from error
+
+        if state in ('downloading', 'checkingDL', 'forcedDL', 'metaDL', 'queuedDL'):
             client_status.set_status_string('Downloading')
 
         # Might want to separate these into a PausedDl and PausedUl in future.
         # qBittorrent 5.0+ reports stoppedDL instead of pausedDL.
-        if torrent['state'] in ('pausedDL', 'stalledDL', 'stoppedDL'):
+        if state in ('pausedDL', 'stalledDL', 'stoppedDL'):
             client_status.set_status_string('Paused')
 
-        if torrent['state'] == 'error':
+        if state == 'error':
             client_status.set_status_string('Failed')
 
-        if torrent['state'] in ('uploading', 'queuedUP', 'checkingUP', 'forcedUP', 'stalledUP', 'pausedUP', 'stoppedUP'):
+        if state in _UPLOAD_COMPLETE_STATES:
             client_status.set_status_string('Completed')
 
         # if torrent['ratio'] >= torrent['max_ratio']:
         #     client_status.set_status_string('Seeded')
 
-        # Store ratio (API may return numbers as strings depending on client/proxy)
-        client_status.ratio = float(torrent['ratio'])
+        client_status.ratio = ratio
+        client_status.progress = progress
+        # Store destination and resource
+        client_status.destination = destination
+        client_status.resource = resource
+        client_status.resource_from_fallback = from_fallback
 
-        # Store progress. Prefer the API progress field (0.0-1.0); fall back to downloaded/size.
-        # Coerce to float: some qBittorrent setups return these fields as strings.
-        if torrent.get('progress') is not None:
-            client_status.progress = int(float(torrent['progress']) * 100)
-        else:
-            size = float(torrent['size'] or 0)
-            client_status.progress = int(float(torrent['downloaded']) / size * 100) if size else 0
-
-        # Store destination
-        client_status.destination = torrent['save_path']
-
-        if torrent.get('content_path'):
-            # Store resource
-            client_status.resource = basename(torrent['content_path'])
-
-        log.info('Qbittorrent torrent: [{name}] using state: [{state}]', {
-            'name': client_status.resource, 'state': torrent['state']
-        })
+        if log_status:
+            log.info('Qbittorrent torrent: [{name}] using state: [{state}]', {
+                'name': client_status.resource, 'state': state
+            })
 
         return client_status
 

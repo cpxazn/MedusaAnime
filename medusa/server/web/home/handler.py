@@ -43,7 +43,12 @@ from medusa.scene_numbering import (
 )
 from medusa.search import SearchType
 from medusa.search.manual import update_finished_search_queue_item
-from medusa.search.queue import SnatchQueueItem
+from medusa.search.queue import (
+    SNATCH_OUTCOME_CONFLICT,
+    SNATCH_OUTCOME_SUCCESS,
+    SnatchQueueItem,
+    queue_manual_snatch,
+)
 from medusa.server.web.core import (
     PageTemplate,
     WebRoot,
@@ -660,18 +665,26 @@ class Home(WebRoot):
         # Create the queue item
         snatch_queue_item = SnatchQueueItem(search_result.series, search_result.episodes, search_result)
 
-        # Add the queue item to the queue
-        app.manual_snatch_scheduler.action.add_item(snatch_queue_item)
+        # Add the snatch to the queue, joining identical work that is already pending or
+        # running, and wait for its completion with a bounded timeout.
+        outcome, active_item = queue_manual_snatch(snatch_queue_item)
 
-        while snatch_queue_item.success is not False:
-            if snatch_queue_item.started and snatch_queue_item.success:
-                # If the snatch was successfull we'll need to update the original searched segment,
-                # with the new status: SNATCHED (2)
-                update_finished_search_queue_item(snatch_queue_item)
-                return json.dumps({
-                    'result': 'success',
-                })
-            time.sleep(1)
+        if outcome == SNATCH_OUTCOME_SUCCESS:
+            # If the snatch was successfull we'll need to update the original searched segment,
+            # with the new status: SNATCHED (2)
+            update_finished_search_queue_item(active_item)
+            return json.dumps({
+                'result': 'success',
+            })
+
+        if outcome == SNATCH_OUTCOME_CONFLICT:
+            logger.log('Manual snatch refused for {0}: another release for these episodes is '
+                       'already being snatched'.format(search_result.name), logger.INFO)
+            return json.dumps({
+                'result': 'conflict',
+                'message': 'Another release for these episodes is already being snatched. '
+                           'Try again once it is finished.',
+            })
 
         return json.dumps({
             'result': 'failure',

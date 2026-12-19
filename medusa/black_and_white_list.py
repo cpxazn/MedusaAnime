@@ -29,6 +29,76 @@ from medusa import db
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
+
+
+def normalize_release_group_name(name):
+    """Return a usable release group name, or None for missing placeholders."""
+    if name is None:
+        return None
+    value = str(name).strip() if not isinstance(name, str) else name.strip()
+    if not value or value.lower() == 'none':
+        return None
+    return value
+
+
+def check_release_group(release_group, whitelist=None, blacklist=None):
+    """Evaluate a release group with the same normalized rules as is_valid().
+
+    Matching is case-insensitive. Missing release groups and the literal
+    placeholder ``None`` are treated as unknown, and when a whitelist or
+    blacklist is configured they are rejected. Overlap between whitelist and
+    blacklist rejects the group because the blacklist check must also pass.
+    """
+    whitelist = list(whitelist or [])
+    blacklist = list(blacklist or [])
+    normalized = normalize_release_group_name(release_group)
+    known = normalized is not None
+    has_lists = bool(whitelist or blacklist)
+
+    result = {
+        'allowed': True,
+        'known': known,
+        'whitelisted': None,
+        'blacklisted': False,
+        'reasons': [],
+        'normalized': normalized.lower() if known else None,
+    }
+
+    if not has_lists:
+        return result
+
+    if not known:
+        result.update({'allowed': False, 'reasons': ['missing_release_group']})
+        return result
+
+    lowered = normalized.lower()
+    reasons = []
+
+    if whitelist:
+        normalized_whitelist = [
+            item.lower() for item in (normalize_release_group_name(value) for value in whitelist)
+            if item is not None
+        ]
+        result['whitelisted'] = lowered in normalized_whitelist
+        if not result['whitelisted']:
+            reasons.append('not_whitelisted')
+
+    if blacklist:
+        normalized_blacklist = [
+            item.lower() for item in (normalize_release_group_name(value) for value in blacklist)
+            if item is not None
+        ]
+        result['blacklisted'] = lowered in normalized_blacklist
+        if result['blacklisted']:
+            reasons.append('blacklisted')
+    else:
+        result['blacklisted'] = False
+
+    result['reasons'] = reasons
+    result['allowed'] = not reasons
+    return result
+
 
 class BlackAndWhiteList(object):
     """Black and White List."""
@@ -52,51 +122,61 @@ class BlackAndWhiteList(object):
         self.blacklist = self._load_list('blacklist')
         self.whitelist = self._load_list('whitelist')
 
-    def _add_keywords(self, table, values):
-        """Add keywords into database for current show.
+    def replace_keywords(self, blacklist=_UNSET, whitelist=_UNSET, extra_queries=None):
+        """Replace black and/or whitelist keywords transactionally.
 
-        :param table: SQL table to add keywords to
-        :param values: Values to be inserted in table
+        All DELETE/INSERT queries, plus any extra_queries (for example an
+        'UPDATE [tv_shows] ...' touching related columns), run through one
+        mass_action call, so they commit or roll back as a single SQLite
+        transaction. The in-memory keyword lists are only updated after the
+        transaction commits cleanly; if mass_action raises, self.blacklist
+        and self.whitelist remain untouched.
+
+        :param blacklist: complete list of keywords to set, or _UNSET to keep current
+        :param whitelist: complete list of keywords to set, or _UNSET to keep current
+        :param extra_queries: optional list of (query, args) tuples committed in the same transaction
         """
-        main_db_con = db.DBConnection()
-        for value in values:
-            main_db_con.action(
-                'INSERT INTO [{table}] (show_id, keyword, indexer_id) '
-                'VALUES (?, ?, ?)'.format(table=table),
-                [self.series_obj.series_id, value, self.series_obj.indexer]
+        querylist = []
+        for table, values in (('blacklist', blacklist), ('whitelist', whitelist)):
+            if values is _UNSET:
+                continue
+            querylist.append(
+                ('DELETE FROM [{table}] WHERE show_id = ? AND indexer_id = ?'.format(table=table),
+                 [self.series_obj.series_id, self.series_obj.indexer])
             )
+            for value in values:
+                querylist.append((
+                    ('INSERT INTO [{table}] (show_id, keyword, indexer_id) '
+                     'VALUES (?, ?, ?)').format(table=table),
+                    [self.series_obj.series_id, value, self.series_obj.indexer]
+                ))
+        if extra_queries:
+            querylist.extend(extra_queries)
+
+        if querylist:
+            main_db_con = db.DBConnection()
+            main_db_con.mass_action(querylist)
+
+        if blacklist is not _UNSET:
+            self.blacklist = list(blacklist)
+            logger.debug('Blacklist set to: {blacklist}', blacklist=self.blacklist)
+        if whitelist is not _UNSET:
+            self.whitelist = list(whitelist)
+            logger.debug('Whitelist set to: {whitelist}', whitelist=self.whitelist)
 
     def set_black_keywords(self, values):
         """Set blacklist to new value.
 
         :param values: Complete list of keywords to be set as blacklist
         """
-        self._del_all_keywords('blacklist')
-        self._add_keywords('blacklist', values)
-        self.blacklist = values
-        logger.debug('Blacklist set to: {blacklist}', blacklist=self.blacklist)
+        self.replace_keywords(blacklist=values)
 
     def set_white_keywords(self, values):
         """Set whitelist to new values.
 
         :param values: Complete list of keywords to be set as whitelist
         """
-        self._del_all_keywords('whitelist')
-        self._add_keywords('whitelist', values)
-        self.whitelist = values
-        logger.debug('Whitelist set to: {whitelist}', whitelist=self.whitelist)
-
-    def _del_all_keywords(self, table):
-        """Remove all keywords for current show.
-
-        :param table: SQL table remove keywords from
-        """
-        main_db_con = db.DBConnection()
-        main_db_con.action(
-            'DELETE FROM [{table}] '
-            'WHERE show_id = ? AND indexer_id = ?'.format(table=table),
-            [self.series_obj.series_id, self.series_obj.indexer]
-        )
+        self.replace_keywords(whitelist=values)
 
     def _load_list(self, table):
         """Fetch keywords for current show.
@@ -132,21 +212,16 @@ class BlackAndWhiteList(object):
         if not (self.whitelist or self.blacklist):
             logger.debug(u'No Whitelist and Blacklist defined, check passed.')
             return True
-        elif not result.release_group:
-            logger.debug('Invalid result, no release group detected')
-            return False
 
-        whitelist = [x.lower() for x in self.whitelist]
-        white_result = result.release_group.lower() in whitelist if self.whitelist else True
-
-        blacklist = [x.lower() for x in self.blacklist]
-        black_result = result.release_group.lower() not in blacklist if self.blacklist else True
-
-        logger.debug('Whitelist check: {white}. Blacklist check: {black}',
-                     white='Passed' if white_result else 'Failed',
-                     black='Passed' if black_result else 'Failed')
-
-        return white_result and black_result
+        evaluation = check_release_group(
+            getattr(result, 'release_group', None), self.whitelist, self.blacklist
+        )
+        logger.debug(
+            'Whitelist check: %s. Blacklist check: %s',
+            'Passed' if evaluation['whitelisted'] is not False else 'Failed',
+            'Passed' if not evaluation['blacklisted'] else 'Failed',
+        )
+        return evaluation['allowed']
 
 
 class BlackWhitelistNoShowIDError(Exception):

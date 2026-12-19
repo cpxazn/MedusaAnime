@@ -222,3 +222,37 @@ def test_history_selection_against_sqlite(tmp_path, monkeypatch, request):
     assert [row['info_hash'] for row in selected] == ['ready', 'batch']
     selected = list(worker._get_history_results_from_db(client, exclude_status=[128]))
     assert [row['info_hash'] for row in selected] == ['downloading']
+
+
+@pytest.mark.parametrize('bad_ratio', [float('nan'), float('inf'), float('-inf'), -0.5, True, 'nan'])
+@pytest.mark.parametrize('action', ['remove_with_data', 'remove', 'pause'])
+def test_seed_ratio_rejects_nonfinite_or_invalid_ratio(env, monkeypatch, bad_ratio, action):
+    monkeypatch.setattr(module.app, 'TORRENT_SEED_ACTION', action)
+    monkeypatch.setattr(providers, 'get_provider_class', Mock(return_value=SimpleNamespace(ratio=0)))
+    env.db.select.return_value = [env.row]
+    status = module.ClientStatus(status_string='Completed')
+    status.ratio = bad_ratio
+    env.client.get_status.return_value = status
+
+    env.worker._check_torrent_ratio(env.client)
+
+    env.client.remove_torrent_data.assert_not_called()
+    env.client.remove_torrent.assert_not_called()
+    env.client.pause_torrent.assert_not_called()
+    env.db.action.assert_not_called()
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_postprocess_postpones_when_destination_has_no_client_resource(env, monkeypatch, tmp_path, failed):
+    (tmp_path / env.row['resource']).write_bytes(b'staged')
+    env.db.select.return_value = [env.row]
+    status = module.ClientStatus(status_string='Failed' if failed else 'Completed')
+    status.destination = str(tmp_path)
+    status.resource = ''
+    env.client.get_status.return_value = status
+    postprocess = Mock()
+    monkeypatch.setattr(env.worker, '_postprocess', postprocess)
+
+    env.worker._check_postprocess(env.client)
+
+    postprocess.assert_not_called()

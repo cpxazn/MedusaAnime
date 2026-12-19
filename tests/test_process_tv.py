@@ -1,6 +1,7 @@
 # coding=utf-8
 """Tests for medusa/process_tv.py."""
 from __future__ import unicode_literals
+
 import os
 
 from medusa import app
@@ -138,7 +139,7 @@ def test_get_files_direct_file(create_file, with_resource, extension):
 @pytest.mark.parametrize('input_form', ['file', 'file_and_resource', 'directory_and_resource'])
 @pytest.mark.parametrize('proc_type,delete_on', [('auto', False), ('manual', False), ('manual', True)])
 def test_process_single_video_respects_cleanup(create_file, monkeypatch, input_form, proc_type, delete_on):
-    """Process the selected file while retaining the existing manual deletion behavior."""
+    """Manual deletion must not expand a single selection to the entire directory."""
     path = create_file('downloads/show.name.s01e01.mkv')
     sibling = create_file('downloads/other.show.s01e01.mkv')
     resource = os.path.basename(path) if input_form != 'file' else None
@@ -164,8 +165,8 @@ def test_process_single_video_respects_cleanup(create_file, monkeypatch, input_f
     failed_handler.assert_not_called()
     assert result.result is True
     assert result.succeeded is True
-    assert os.path.isfile(sibling) is not delete_on
-    assert os.path.isdir(os.path.dirname(path)) is not delete_on
+    assert os.path.isfile(sibling)
+    assert os.path.isdir(os.path.dirname(path))
 
 
 @pytest.mark.parametrize('input_form', ['file', 'file_and_resource', 'directory_and_resource'])
@@ -575,6 +576,8 @@ base_path: Base path used to create the temporary folder/file structure for the 
 structure: Use a tuple to create test files. Pass a dict in the tuple to create a more advanced
     folder file structure.
 """
+
+
 @pytest.mark.parametrize('p', [
     {   # Resource name given, but not found
         'path': 'media/postprocess/complete',

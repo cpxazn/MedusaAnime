@@ -654,6 +654,7 @@ class Application(object):
             app.HANDLE_REVERSE_PROXY = bool(check_setting_int(app.CFG, 'General', 'handle_reverse_proxy', 0))
             app.ROOT_DIRS = check_setting_list(app.CFG, 'General', 'root_dirs')
             app.QUALITY_DEFAULT = check_setting_int(app.CFG, 'General', 'quality_default', SD)
+            app.FREEZE_DOWNLOADED = bool(check_setting_int(app.CFG, 'General', 'freeze_downloaded', 1))
             app.STATUS_DEFAULT = check_setting_int(app.CFG, 'General', 'status_default', SKIPPED)
             app.STATUS_DEFAULT_AFTER = check_setting_int(app.CFG, 'General', 'status_default_after', WANTED)
             app.VERSION_NOTIFY = bool(check_setting_int(app.CFG, 'General', 'version_notify', 1))
@@ -1716,6 +1717,7 @@ class Application(object):
         # Need to explicitly cast set to list, as configObj can't handle sets.
         new_config['General']['allowed_extensions'] = list(app.ALLOWED_EXTENSIONS)
         new_config['General']['quality_default'] = int(app.QUALITY_DEFAULT)
+        new_config['General']['freeze_downloaded'] = int(app.FREEZE_DOWNLOADED)
         new_config['General']['status_default'] = int(app.STATUS_DEFAULT)
         new_config['General']['status_default_after'] = int(app.STATUS_DEFAULT_AFTER)
         # TODO: Rename to season_folders_default
