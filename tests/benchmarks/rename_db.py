@@ -6,6 +6,8 @@ Repeat for timing dispersion. Each timing and VM sample gets fresh migrated DBs 
 four media/subtitle pairs. Only VM samples use progress, trace and decoder hooks.
 Lock = Medusa main DB mutex held inside foreign checks, not SQLite write time.
 External commits happen between moves, not concurrently with a held cursor.
+Compare worst-case showid collisions across indexers against unrelated shows
+with 25 episodes each before interpreting the composite index replay.
 
 The separate SQL experiment measures lookup work only, not migration/storage,
 trigger costs or Python normalization. The shadow index is a hypothesis, NOT a
@@ -33,11 +35,12 @@ FOREIGN = '(indexer IS NOT ? OR showid IS NOT ?)'
 SIZES = (1000, 17000, 50000)
 
 
-def _seed(connection, size):
+def _seed(connection, size, distributed=False):
     def rows():
         for n in range(size):
             path = '/ep-1/other/Season 01/background-{0}.mkv'.format(n)
-            yield 999, 101, n, path if n % 2 else path.encode()
+            showid = 102 + n // 25 if distributed else 101
+            yield 999, showid, n, path if n % 2 else path.encode()
 
     with connection:
         connection.executemany(INSERT, rows())
@@ -60,16 +63,16 @@ class _Mutex:
             self.holds.append(elapsed)
 
 
-@pytest.mark.parametrize('size', SIZES)
+@pytest.mark.parametrize('size,distributed', [(n, False) for n in SIZES] + [(max(SIZES), True)])
 @pytest.mark.parametrize('writes', ['quiet', 'shared', 'external'])
 @pytest.mark.parametrize('vm', [False, True])
-def test_handler(library, monkeypatch, size, writes, vm):  # noqa: F811
+def test_handler(library, monkeypatch, size, distributed, writes, vm):  # noqa: F811
     sources = [library(n, 'ep-{0}.mkv'.format(n)) for n in range(1, 5)]
     for path in sources:
         path.with_suffix('.en.srt').write_bytes(b'sub')
     con = db.DBConnection()
     connection = con.connection
-    _seed(connection, size)
+    _seed(connection, size, distributed)
     mutex = _Mutex(db.db_locks[con.filename])
     monkeypatch.setitem(db.db_locks, con.filename, mutex)
     check = _RenameBatch._check_foreign_paths
@@ -133,7 +136,7 @@ def test_handler(library, monkeypatch, size, writes, vm):  # noqa: F811
         target = Path(row['location'])
         assert not path.exists() and target.read_bytes() == path.name.encode()
         assert not path.with_suffix('.en.srt').exists() and target.with_suffix('.en.srt').read_bytes() == b'sub'
-    print('foreign', size, writes, 'commits', commits, 'scans', len(scans))
+    print('foreign', size, 'distributed' if distributed else 'collision', writes, 'commits', commits, 'scans', len(scans))
     if vm:
         statements.append((steps, False, ''))
         foreign = [(end - begin, sql) for (begin, active, sql), (end, _, _) in zip(statements, statements[1:]) if active]
