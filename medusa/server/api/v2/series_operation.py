@@ -272,11 +272,16 @@ class _RenameBatch(object):
                         'AND location = ?',
                         (destination, preview.file_size, preview.hasnfo, preview.hastbn) + identity + (row['location'],)))
 
+                # SQLite counts even rolled-back writes. Only credit a full, verified
+                # attempt when COMMIT is busy; never adopt the live counter on retry.
+                verified = 0
+
                 def check(connection, written):
+                    nonlocal verified
                     # DBConnection.select would commit the transaction. Use this raw snapshot throughout.
                     version = connection.execute('SELECT data_version FROM pragma_data_version').fetchone()
                     external, local = self.version
-                    if version['data_version'] != external or connection.total_changes != local + written * len(group):
+                    if version['data_version'] != external or connection.total_changes != local + verified + written * len(group):
                         raise db.StaleRecordError('Concurrent write during rename')
                     if written:
                         for row, preview in zip(group, previews):
@@ -290,8 +295,12 @@ class _RenameBatch(object):
                                     bool(saved['hastbn']) != bool(preview.hastbn)):
                                 raise db.StaleRecordError('Rename not persisted')
                     verify()
+                    if written:
+                        verified += len(group)
 
                 self.con.mass_action(updates, expected_rowcount=1, transaction_check=check)
+                external, local = self.version
+                self.version = external, local + verified - len(group)
         except (OSError, OrganizeConflictError, ValueError, db.StaleRecordError) as error:
             self.index.invalidate()
             log.warning('Rename of {source} failed: {error!r}', {'source': source, 'error': error})
@@ -311,7 +320,7 @@ class _RenameBatch(object):
                         object.__setattr__(cached, 'hastbn', preview.hastbn)
         if state['retired']:
             cleanup.update(os.path.dirname(src) for src, _, _ in moves)
-            self.index.apply_moves([(src, target) for src, target, _ in moves], linked=True)
+            self.index.apply_moves([(src, target) for src, target, _ in moves], captures=state['captures'])
         else:
             self.index.invalidate()
         for directory in created_dirs:

@@ -1,10 +1,12 @@
 # coding=utf-8
 """No-clobber publication for one API rename group, including its sidecars."""
 import errno
+import hashlib
 import logging
 import os
 import shutil
 import stat
+import sys
 import tempfile
 from contextlib import contextmanager
 
@@ -19,9 +21,13 @@ _FALLBACK_ERRNOS = (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, 'EOP
 _NO_LINK_ERRNOS = (errno.EPERM, errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP))
 
 
-def _publish(source, target):
-    """Keep original names until commit. link(2) atomically refuses an occupied name."""
-    os.link(source, target, follow_symlinks=False)
+def _publish(source, target, handle):
+    """Force linkat(AT_SYMLINK_FOLLOW) on a pinned Linux file, never the public source."""
+    directory = os.open('/proc/self/fd', os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.link(str(handle.fileno()), target, src_dir_fd=directory, follow_symlinks=True)
+    finally:
+        os.close(directory)
 
 
 def _stamp_fd(fd):
@@ -30,101 +36,209 @@ def _stamp_fd(fd):
                   getattr(info, 'st_file_attributes', 0), stat.S_ISLNK(info.st_mode), info.st_nlink)
 
 
-def _copy_across_devices(source, target, before):
-    # Stage privately on the target volume. Never stream into an exposed final name.
-    target_dir = os.path.dirname(target)
-    with tempfile.TemporaryDirectory(prefix='.medusa-rename-', dir=target_dir) as folder:
-        staged = os.path.join(folder, 'incoming.part')
-        shutil.copy2(source, staged, follow_symlinks=False)
-        with open(staged, 'rb') as handle:
-            os.fsync(handle.fileno())
-        original = _stamp(staged)
-        if original.size != before.size or _stamp(source) != before:
-            raise OSError('Incomplete or stale staged copy: {0}'.format(source))
+def _digest(handle, expected):
+    # Link and rename both mask ctime changes. Never infer content from the new stamp.
+    if _stamp_fd(handle.fileno()) != expected:
+        raise OSError('File replaced before verification')
+    handle.seek(0)
+    digest = hashlib.sha256()
+    for block in iter(lambda: handle.read(1024 * 1024), b''):
+        digest.update(block)
+    if handle.tell() != expected.size or _stamp_fd(handle.fileno()) != expected:
+        raise OSError('File changed during verification')
+    return digest.digest()
+
+
+def _open_read(path, directory=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    return os.fdopen(fd, 'rb', buffering=0)
+
+
+@contextmanager
+def _private(parent):
+    """Never recursively clean a recovery directory, even after an exception."""
+    folder = tempfile.mkdtemp(prefix='.medusa-rename-', dir=parent)
+    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    info = None
+    try:
+        info = os.fstat(fd)
+        if info.st_mode & 0o077 or info.st_uid != os.geteuid():
+            raise OSError('Private rename directory unavailable')
+        yield folder, fd
+    finally:
+        os.close(fd)
         try:
-            _publish(staged, target)
+            if info is None or not os.path.samestat(info, os.lstat(folder)):
+                raise OSError('Recovery directory changed')
+            os.rmdir(folder)
         except OSError as error:
-            if error.errno not in _NO_LINK_ERRNOS:
-                raise
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-            if hasattr(os, 'O_BINARY'):
-                flags |= os.O_BINARY
-            mode = stat.S_IMODE(before.mode) or 0o644
-            fd = os.open(target, flags, mode)
-            created = _stamp_fd(fd)
+            log.error('Manual recovery required at {path}: {error!r}', {'path': folder, 'error': error})
+
+
+def _restore(directory, path):
+    # renameat2(RENAME_NOREPLACE) also restores symlinks without following them.
+    # If unsupported or occupied, leave the captured entry for manual recovery.
+    import ctypes
+    try:
+        restore = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        raise OSError('No atomic no-replace restore available')
+    if restore(directory, b'captured', -100, os.fsencode(path), 1):
+        raise OSError(ctypes.get_errno(), 'Cannot safely restore captured entry', path)
+
+
+def _capture(path, expected, digest, other=None, survivor=None):
+    """Move out of the public namespace first. Only unlink inside our pinned directory."""
+    with _private(os.path.dirname(path)) as (folder, directory):
+        os.rename(path, 'captured', dst_dir_fd=directory)
+        try:
+            if not stat.S_ISREG(os.lstat('captured', dir_fd=directory).st_mode):
+                raise OSError('Unexpected recovery entry')
+            with _open_read('captured', directory) as handle:
+                live = _stamp_fd(handle.fileno())
+                if live._replace(changed=expected.changed) != expected:
+                    raise OSError('Concurrent replacement at {0}'.format(path))
+                if _digest(handle, live) != digest:
+                    raise OSError('Concurrent edit at {0}'.format(path))
+                if other is not None:
+                    # Renaming a hardlink changes ctime on its surviving alias too.
+                    if _stamp(other) != (live if survivor == expected else survivor):
+                        raise OSError('Surviving name changed: {0}'.format(other))
+                if (_stamp_fd(handle.fileno()) != live or
+                        not os.path.samestat(os.fstat(handle.fileno()), os.lstat('captured', dir_fd=directory))):
+                    raise OSError('Recovery entry changed')
+            os.unlink('captured', dir_fd=directory)
+        except BaseException:
+            _restore(directory, path)
+            raise
+        return folder
+
+
+def _copy_metadata(handle, info):
+    fd = handle.fileno()
+    os.utime(fd, ns=(info.st_atime_ns, info.st_mtime_ns))
+    os.fchmod(fd, stat.S_IMODE(info.st_mode) & 0o777)
+    os.fsync(fd)
+
+
+def _exclusive_copy(staged, target, info):
+    fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    with os.fdopen(fd, 'w+b', buffering=0) as out:
+        staged.seek(0)
+        try:
+            shutil.copyfileobj(staged, out)
+        except OSError:
+            partial = _stamp_fd(fd)
+            out.close()
             try:
-                with os.fdopen(fd, 'wb') as out_handle, open(staged, 'rb') as in_handle:
-                    shutil.copyfileobj(in_handle, out_handle)
-                    out_handle.flush()
-                    os.fsync(out_handle.fileno())
-                    original = _stamp_fd(out_handle.fileno())
-            except Exception:
+                # Only discard an actual prefix of our copy, not arbitrary edits
+                # made to the exclusive output before the error surfaced.
+                staged.seek(0)
+                remaining = partial.size
+                prefix = hashlib.sha256()
+                while remaining:
+                    block = staged.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        raise OSError('Partial file exceeds staged copy')
+                    prefix.update(block)
+                    remaining -= len(block)
+                _capture(target, partial, prefix.digest())
+            except OSError as error:
+                log.error('Manual recovery required at {path}: {error!r}', {'path': target, 'error': error})
+            raise
+        _copy_metadata(out, info)
+        return _stamp_fd(fd)
+
+
+def _discard_stage(staged, directory, name, expected):
+    if (_stamp_fd(staged.fileno()) != expected or
+            not os.path.samestat(os.fstat(staged.fileno()), os.lstat(name, dir_fd=directory))):
+        raise OSError('Staging entry changed')
+    staged.close()
+    os.unlink(name, dir_fd=directory)
+
+
+def _copy_across_devices(source, target, before, handle, digest):
+    # Stage privately on the target volume. Only the exclusive fallback streams publicly.
+    with _private(os.path.dirname(target)) as (folder, directory):
+        name = 'incoming.part'
+        fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=directory)
+        with os.fdopen(fd, 'w+b', buffering=0) as staged:
+            info = os.fstat(handle.fileno())
+            handle.seek(0)
+            shutil.copyfileobj(handle, staged)
+            _copy_metadata(staged, info)
+            original = _stamp_fd(fd)
+            if _digest(staged, original) != digest or _stamp(source) != before:
+                raise OSError('Incomplete or stale staged copy: {0}'.format(source))
+            try:
+                _publish(os.path.join(folder, name), target, staged)
+            except OSError as error:
+                if error.errno not in _NO_LINK_ERRNOS:
+                    raise
                 try:
-                    if os.path.lexists(target):
-                        live = _stamp(target)
-                        if (live.device, live.inode) == (created.device, created.inode):
-                            os.unlink(target)
-                except OSError:
-                    pass
-                raise
-            try:
-                shutil.copystat(staged, target, follow_symlinks=False)
-            except OSError:
-                pass
-            updated = _stamp(target)
-            if (updated.device, updated.inode) != (created.device, created.inode):
-                raise OSError('Destination replaced during metadata copy: {0}'.format(target))
-            original = updated
-    _sync_dir(target_dir)
+                    return _exclusive_copy(staged, target, info)
+                finally:
+                    _discard_stage(staged, directory, name, original)
+            linked = _stamp_fd(fd)
+            if (linked._replace(changed=original.changed, links=original.links) != original
+                    or linked.links != original.links + 1 or _stamp(target) != linked):
+                raise OSError('Publication changed; check recovery paths {0}, {1}'.format(folder, target))
+            _discard_stage(staged, directory, name, linked)
     return original
 
 
 def _link(source, target, before):
-    if _stamp(source) != before:
-        raise OSError('Source changed before rename: {0}'.format(source))
-    try:
-        _publish(source, target)
-    except OSError as error:
-        if error.errno not in _FALLBACK_ERRNOS:
-            raise
-        original = _copy_across_devices(source, target, before)
-        retained = before
-    else:
-        original = before
-        retained = _stamp(source)
+    with _open_read(source) as handle:
+        digest = _digest(handle, before)
+        if _stamp(source) != before:
+            raise OSError('Source changed before rename: {0}'.format(source))
+        try:
+            _publish(source, target, handle)
+        except OSError as error:
+            if error.errno not in _FALLBACK_ERRNOS:
+                raise
+            original = _copy_across_devices(source, target, before, handle, digest)
+            retained = before
+        else:
+            original = before
+            retained = _stamp_fd(handle.fileno())
         _sync_dir(os.path.dirname(target))
-    after = _stamp(target)
-    # Only link count and ctime should change. Bind the published name to the
-    # original inode, not whatever a racing writer left at the destination.
-    if (after._replace(changed=original.changed, links=original.links) != original
-            or (original is before and retained != after)):
-        raise OSError('Publication changed; check recovery paths {0}, {1}'.format(source, target))
-    return source, retained, target, after
+        after = _stamp(target)
+        if (after._replace(changed=original.changed, links=original.links) != original
+                or (original is before and retained != after) or _stamp(source) != retained):
+            raise OSError('Publication changed; check recovery paths {0}, {1}'.format(source, target))
+        with _open_read(target) as published:
+            if _digest(published, after) != digest:
+                raise OSError('Publication edited; check recovery paths {0}, {1}'.format(source, target))
+    return source, retained, target, after, digest
 
 
-def _verify(source, retained, target, after):
+def _verify(source, retained, target, after, digest):
     if _stamp(source) != retained or _stamp(target) != after:
         raise OSError('Concurrent change to {0} or {1}'.format(source, target))
 
 
-def _retire(source, retained, target, after, *, rollback):
+def _retire(source, retained, target, after, digest, *, rollback):
     """Only retire a verified duplicate. Preserve both names on ambiguous recovery."""
     try:
-        _verify(source, retained, target, after)
-        os.unlink(target if rollback else source)
-        return True
+        _verify(source, retained, target, after, digest)
+        if rollback:
+            return _capture(target, after, digest, source, retained)
+        return _capture(source, retained, digest, target, after)
     except OSError as error:
         log.error('Manual recovery required; check {src} and {dst}: {error!r}',
                   {'src': source, 'dst': target, 'error': error})
-        return False
 
 
 @contextmanager
 def publish_group(root, moves):
     """Keep the entire source group available until the checked SQLite commit."""
+    if sys.platform != 'linux':
+        raise OSError('Pinned rename publication unavailable')
     directories = _OrganizeTransaction(root)
     published = []
-    state = {'retired': True}
+    state = {'retired': True, 'captures': []}
 
     def verify():
         for item in published:
@@ -143,5 +257,8 @@ def publish_group(root, moves):
         directories.rollback_published()
         raise
     for item in published:
-        if not _retire(*item, rollback=False):
+        folder = _retire(*item, rollback=False)
+        if folder:
+            state['captures'].append(folder)
+        else:
             state['retired'] = False

@@ -235,14 +235,14 @@ def test_foreign_race_and_ambiguous_recovery(library, organize_env, monkeypatch,
     if when in ('at_link', 'before_rollback'):
         monkeypatch.setattr(rename_transaction, '_publish', race_publish)
     else:
-        orig_unlink = os.unlink
+        orig_move = os.rename
 
         def fail_retire(path, *args, **kwargs):
             if Path(path) == source:
                 raise PermissionError('cannot unlink source')
-            return orig_unlink(path, *args, **kwargs)
+            return orig_move(path, *args, **kwargs)
 
-        monkeypatch.setattr(os, 'unlink', fail_retire)
+        monkeypatch.setattr(os, 'rename', fail_retire)
 
     with caplog.at_level(logging.WARNING):
         rename('s1e1')
@@ -337,3 +337,173 @@ def test_non_api_episode_rename_preserved(library, organize_env, monkeypatch):  
     assert _unbuffered_bytes(target) == b'source.mkv'
     assert _unbuffered_bytes(target.with_suffix('.srt')) == b'sub'
     assert _db_rows()[0]['location'] == str(target)
+
+
+@pytest.mark.parametrize('fault', ['link', 'stage', 'metadata', 'symlink', 'swap_source'])
+@pytest.mark.parametrize('dirty', [False, True])
+def test_publication_boundary(library, organize_env, monkeypatch, fault, dirty):  # noqa: F811
+    source = library(1, 'source.mkv')
+    sibling = library(2, 'sibling.mkv')
+    cached = organize_env['series'].get_episode(1, 1)
+    cached.reset_dirty()
+    if dirty:
+        cached.name = 'Unsaved'
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target{0}'.format(self.episode))
+    target = source.with_name('target1.mkv')
+    outside = source.parent.parent / 'outside'
+    outside.write_bytes(b'outside')
+    outside.chmod(0o600)
+    source.chmod(0o644)
+    publish, link = rename_transaction._publish, os.link
+    copystat, chmod = rename_transaction.shutil.copystat, os.fchmod
+    hit = []
+
+    def edit():
+        hit.append(True)
+        stamp = target.stat()
+        target.write_bytes(b'X' * stamp.st_size)
+        os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+
+    def inject(src, dst, *args, **kwargs):
+        if Path(dst) == target:
+            if fault in ('metadata', 'symlink'):
+                raise OSError(errno.EPERM, 'no links')
+            if fault == 'stage' and Path(src) == source:
+                raise OSError(errno.EXDEV, 'cross device')
+        return publish(src, dst, *args, **kwargs)
+
+    def at_link(src, dst, **kwargs):
+        if Path(dst) == target and fault == 'swap_source':
+            hit.append(True)
+            source.rename(source.with_suffix('.saved'))
+            source.write_bytes(b'foreign')
+        link(src, dst, **kwargs)
+        if Path(dst) == target and fault in ('link', 'stage'):
+            edit()
+
+    def metadata(func, *args, **kwargs):
+        final = target.exists() and not hit
+        if final and fault == 'symlink':
+            hit.append(True)
+            target.unlink()
+            target.symlink_to(outside)
+        func(*args, **kwargs)
+        if final and fault == 'metadata':
+            edit()
+
+    monkeypatch.setattr(rename_transaction, '_publish', inject)
+    monkeypatch.setattr(os, 'link', at_link)
+    monkeypatch.setattr(os, 'fchmod', lambda *a: metadata(chmod, *a))
+    monkeypatch.setattr(rename_transaction.shutil, 'copystat', lambda *a, **kw: metadata(copystat, *a, **kw))
+    rename('s1e1', 's1e2')
+    assert hit == [True]
+    if fault == 'swap_source':
+        assert source.read_bytes() == b'foreign'
+        assert not target.exists() or target.read_bytes() == b'source.mkv'
+    elif fault == 'symlink':
+        assert target.is_symlink() and outside.stat().st_mode & 0o777 == 0o600
+        assert source.read_bytes() == b'source.mkv'
+    else:
+        assert target.read_bytes() == b'X' * len(b'source.mkv')
+        assert source.read_bytes() == (target.read_bytes() if fault == 'link' else b'source.mkv')
+    assert cached.location == _db_rows()[0]['location'] == str(source)
+    assert cached.dirty == dirty and cached.name == ('Unsaved' if dirty else 'Episode 1')
+    assert not sibling.exists() and Path(_db_rows()[1]['location']).read_bytes() == b'sibling.mkv'
+
+
+@pytest.mark.parametrize('phase', ['success', 'rollback', 'partial', 'occupied', 'partial_clean'])
+def test_swap_at_removal(library, monkeypatch, caplog, phase):  # noqa: F811
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    victim = source if phase == 'success' else target
+    hit = []
+
+    def intercept(func, path, *args, **kwargs):
+        if phase != 'partial_clean' and Path(path) == victim and not hit:
+            hit.append(True)
+            victim.rename(victim.with_suffix('.saved'))
+            victim.write_bytes(b'foreign')
+        result = func(path, *args, **kwargs)
+        if phase == 'occupied' and Path(path) == victim:
+            victim.write_bytes(b'new claimant')
+        return result
+
+    unlink, move = os.unlink, os.rename
+    monkeypatch.setattr(os, 'unlink', lambda *a, **kw: intercept(unlink, *a, **kw))
+    monkeypatch.setattr(os, 'rename', lambda *a, **kw: intercept(move, *a, **kw))
+    if phase in ('rollback', 'occupied'):
+        db.DBConnection().action('CREATE TEMP TRIGGER reject BEFORE UPDATE ON tv_episodes BEGIN SELECT RAISE(IGNORE); END')
+    if phase.startswith('partial'):
+        def unsupported(*args, **kwargs):
+            raise OSError(errno.EPERM, 'no links')
+
+        copy = rename_transaction.shutil.copyfileobj
+
+        def fail_copy(src, dst):
+            if not target.exists():
+                return copy(src, dst)
+            dst.write(src.read(1))
+            raise OSError('partial')
+
+        monkeypatch.setattr(rename_transaction, '_publish', unsupported)
+        monkeypatch.setattr(rename_transaction.shutil, 'copyfileobj', fail_copy)
+    rename('s1e1')
+    if phase == 'partial_clean':
+        assert not target.exists() and not list(source.parent.glob('.medusa-rename-*'))
+        assert source.read_bytes() == b'source.mkv' and _db_rows()[0]['location'] == str(source)
+        return
+    assert hit
+    if phase == 'occupied':
+        assert victim.read_bytes() == b'new claimant'
+    if phase == 'occupied' or not victim.exists():
+        # Some FUSE volumes reject RENAME_NOREPLACE. Never retry with replace.
+        captured, = victim.parent.glob('.medusa-rename-*/captured')
+        assert captured.read_bytes() == b'foreign' and str(captured.parent) in caplog.text
+    else:
+        assert victim.read_bytes() == b'foreign'
+    persisted = target if phase == 'success' else source
+    assert persisted.read_bytes() == b'source.mkv' and _db_rows()[0]['location'] == str(persisted)
+
+
+@pytest.mark.parametrize('writer', [None, 'external', 'shared'])
+def test_busy_commit_retry(library, organize_env, monkeypatch, writer):  # noqa: F811
+    source = library(1, 'source.mkv')
+    _insert_episode(organize_env['series'], 1, 2, source)
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    con = db.DBConnection()
+    raw = con.connection
+    mode = raw.execute('PRAGMA journal_mode').fetchone()['journal_mode']
+    timeout = raw.execute('PRAGMA busy_timeout').fetchone()['timeout']
+    reader = sqlite3.connect(con.path)
+    sleeps = []
+
+    def release(seconds):
+        sleeps.append(raw.total_changes - start)
+        assert not raw.in_transaction
+        reader.rollback()
+        if writer:
+            connection = reader if writer == 'external' else raw
+            connection.execute('UPDATE tv_episodes SET watched = 1 WHERE episode = 1')
+            connection.commit()
+
+    try:
+        assert raw.execute('PRAGMA journal_mode=DELETE').fetchone()['journal_mode'] == 'delete'
+        raw.execute('PRAGMA busy_timeout=1')
+        reader.execute('BEGIN')
+        reader.execute('SELECT * FROM tv_episodes').fetchall()
+        start = raw.total_changes
+        monkeypatch.setattr(time, 'sleep', release)
+        rename('s1e1')
+        assert sleeps == [2]
+        persisted = source if writer else target
+        assert persisted.read_bytes() == b'source.mkv'
+        assert not (target if writer else source).exists()
+        assert [row['location'] for row in _db_rows()] == [str(persisted)] * 2
+        if writer:
+            assert reader.execute('SELECT watched FROM tv_episodes WHERE episode=1').fetchone() == (1,)
+    finally:
+        reader.close()
+        raw.execute('PRAGMA busy_timeout={0}'.format(timeout))
+        raw.execute('PRAGMA journal_mode={0}'.format(mode)).fetchone()

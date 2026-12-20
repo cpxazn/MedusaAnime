@@ -94,17 +94,22 @@ class RenameEvents:
         except (OSError, ValueError):
             self.close()
 
-    def matches(self, moves=(), *, linked=False):
-        """Require complete ordered pairs, then EAGAIN. No waiting for missing halves."""
+    def matches(self, moves=(), *, captures=()):
+        """Require exact rename pairs or a complete publication and quarantine sequence."""
         if self.fd is None:
             return False
         # The API publishes all links first and only then retires originals.
         # Never accept unpaired events for ordinary rename callers.
         attrib_budget = Counter()
-        if linked:
+        if captures:
             creates = [self._event(dst, 0x100, 0) for _, dst in moves]
-            deletes = [self._event(src, 0x200, 0) for src, _ in moves]
-            expected = iter(creates + deletes)
+            # Match each private directory by exact name, not a wildcard prefix.
+            if len(captures) != len(moves):
+                return False
+            for (src, _), folder in zip(moves, captures):
+                creates.extend((self._event(folder, 0x40000100, 0), self._event(src, _FROM, 0),
+                                self._event(folder, 0x40000200, 0)))
+            expected = iter(creates)
             # Linking and unlinking a watched regular file updates nlink/ctime (IN_ATTRIB).
             for src, _ in moves:
                 fwd = self.watched_files.get(os.path.abspath(src))
@@ -118,7 +123,7 @@ class RenameEvents:
                 data = os.read(self.fd, 16384)
             except BlockingIOError:
                 if pending is None and next(expected, None) is None and not attrib_budget:
-                    if linked:
+                    if captures:
                         for src, dst in moves:
                             src_abs = os.path.abspath(src)
                             if src_abs in self.watched_files:
@@ -139,17 +144,21 @@ class RenameEvents:
                 offset += size
                 if len(raw) != size:
                     return False
-                if linked and size == 0 and mask == 0x04 and cookie == 0:
+                if captures and size == 0 and mask == 0x04 and cookie == 0:
                     if not attrib_budget[wd]:
                         return False
                     attrib_budget[wd] -= 1
                     if not attrib_budget[wd]:
                         del attrib_budget[wd]
                     continue
-                if (not linked and not cookie) or not raw.endswith(b'\0'):
+                if (not captures and not cookie) or not raw.endswith(b'\0'):
                     return False  # includes overflow, ignored watches and non-move events
                 event = (wd, mask, cookie, raw.rstrip(b'\0'))
-                if linked:
+                if captures:
+                    if mask == _FROM and cookie:
+                        event = (wd, mask, 0, event[3])
+                    elif mask == _FROM:
+                        return False
                     if event != next(expected, None):
                         return False
                     continue
