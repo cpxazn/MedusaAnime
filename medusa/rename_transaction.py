@@ -312,8 +312,13 @@ class _Parents:
         for path, base in reversed(list(self.created.items())):
             name = os.path.basename(path)
             try:
-                if os.path.samestat(os.fstat(self.handles[path]), os.lstat(name, dir_fd=base)):
-                    os.rmdir(name, dir_fd=base)
+                fd = self.handles[path]
+                expected = os.fstat(fd)
+                with os.scandir(fd) as entries:
+                    if next(entries, None) is not None:
+                        continue
+                if os.path.samestat(expected, os.lstat(name, dir_fd=base)):
+                    _capture_empty_child(base, name, expected)
             except OSError:
                 log.warning('Cannot remove rename directory {path}', {'path': path})
 
@@ -371,14 +376,24 @@ def defer_rename_cleanup():
     """Keep one handle per source parent until the end of this batch."""
     with ExitStack() as stack:
         pending = {}
+        disabled = False
 
         def remember(parents):
+            nonlocal disabled
+            if disabled:
+                return
             for path, fd in parents.items():
                 if path not in pending:
                     try:
                         pending[path] = os.dup(fd)
                     except OSError:
-                        log.warning('Cannot pin rename cleanup directory {path}', {'path': path})
+                        # Any ancestor may overlap an unverified subtree. Give
+                        # back the descriptors and skip this entire batch.
+                        disabled = True
+                        pending.clear()
+                        stack.close()
+                        log.warning('Skipping batch cleanup: cannot pin {path}', {'path': path})
+                        return
                     else:
                         stack.callback(os.close, pending[path])
 

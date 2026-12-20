@@ -764,11 +764,22 @@ def test_deferred_cleanup_checks_parent_identity(library, organize_env, monkeypa
     assert (original / 'keep' / 'data').read_bytes() == b'keep'
 
 
-def test_cleanup_overlap_preserves_replacement(library, organize_env, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('exhausted', [False, True])
+def test_cleanup_overlap_preserves_replacement(library, organize_env, monkeypatch, exhausted):  # noqa: F811
     root = organize_env['show_root']
     folder = root / 'Original'
     folder.mkdir()
+    dup = os.dup
+    failures = []
+
+    def limited(fd):
+        if exhausted and os.path.samestat(os.fstat(fd), folder.stat()):
+            failures.append(fd)
+            raise OSError(errno.EMFILE, 'no descriptors')
+        return dup(fd)
+
     first = library(1, 'Original/one.mkv')
+    monkeypatch.setattr(os, 'dup', limited)
     library(2, 'two.mkv')
     monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target{}'.format(self.episode))
 
@@ -780,14 +791,20 @@ def test_cleanup_overlap_preserves_replacement(library, organize_env, monkeypatc
     monkeypatch.setattr(notifiers.synoindex_notifier, 'move_file', replace)
     rename('s1e1', 's1e2')
     assert (root / 'target1.mkv').exists() and (root / 'target2.mkv').exists()
+    assert bool(failures) == exhausted
     assert (folder / 'foreign').is_dir()
 
 
-def test_cleanup_swap_before_removal(library, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize('rollback', [False, True])
+def test_cleanup_swap_before_removal(library, monkeypatch, rollback):  # noqa: F811
     root = library(1, 'source.mkv').parent
     victim = root / 'victim'
-    victim.mkdir()
-    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    if rollback:
+        db.DBConnection().action('CREATE TEMP TRIGGER reject BEFORE UPDATE ON tv_episodes BEGIN SELECT RAISE(IGNORE); END')
+        monkeypatch.setattr(Episode, 'proper_path', lambda self: 'victim/target')
+    else:
+        victim.mkdir()
+        monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
     move, remove = os.rename, os.rmdir
     replacements = []
 
@@ -802,7 +819,9 @@ def test_cleanup_swap_before_removal(library, monkeypatch):  # noqa: F811
     monkeypatch.setattr(os, 'rename', lambda *a, **kw: swap(move, *a, **kw))
     try:
         rename('s1e1')
-        assert (root / 'target.mkv').exists() and (root / 'saved').is_dir()
+        media = root / ('source.mkv' if rollback else 'target.mkv')
+        assert media.read_bytes() == b'source.mkv' and (root / 'saved').is_dir()
+        assert _db_rows()[0]['location'] == str(media)
         assert replacements and os.fstat(replacements[0]).st_nlink > 0
     finally:
         for fd in replacements:
