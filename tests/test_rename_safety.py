@@ -241,7 +241,7 @@ def test_foreign_race_and_ambiguous_recovery(library, organize_env, monkeypatch,
         orig_move = os.rename
 
         def fail_retire(path, *args, **kwargs):
-            if Path(path) == source:
+            if Path(path).resolve() == source:
                 raise PermissionError('cannot unlink source')
             return orig_move(path, *args, **kwargs)
 
@@ -675,6 +675,90 @@ def test_owned_copy_cleanup(library, monkeypatch, fault):  # noqa: F811
     else:
         assert not target.exists()
     assert not list(source.parent.glob('.medusa-rename-*'))
+
+
+def test_unbuffered_short_write_fails_before_next_block():
+    writer = rename_transaction._CheckedWriter(SimpleNamespace(write=lambda data: 3))
+    with pytest.raises(OSError, match='Short rename copy'):
+        writer.write(b'source.mkv')
+
+
+@pytest.mark.parametrize('stage', [True, False])
+def test_short_copy_is_retryable(library, monkeypatch, stage):  # noqa: F811
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    copy = rename_transaction.shutil.copyfileobj
+    hits = []
+
+    def no_links(*args, **kwargs):
+        raise OSError(errno.EPERM, 'no links')
+
+    def truncate(src, dst):
+        if stage != target.exists() and not hits:
+            hits.append(True)
+            dst.write(src.read(3))
+            return
+        copy(src, dst)
+
+    monkeypatch.setattr(rename_transaction, '_publish', no_links)
+    monkeypatch.setattr(rename_transaction.shutil, 'copyfileobj', truncate)
+    rename('s1e1')
+    assert hits and source.read_bytes() == b'source.mkv'
+    assert _db_rows()[0]['location'] == str(source)
+    assert not target.exists() and not list(source.parent.glob('.medusa-rename-*'))
+    rename('s1e1')
+    assert target.read_bytes() == b'source.mkv' and not source.exists()
+    assert _db_rows()[0]['location'] == str(target)
+
+
+def test_source_parent_swap_at_capture(library, organize_env, monkeypatch):  # noqa: F811
+    (organize_env['show_root'] / 'Original').mkdir()
+    source = library(1, 'Original/source.mkv')
+    root = source.parent.parent
+    outside = root.parent / 'outside'
+    outside.mkdir()
+    alias = outside / source.name
+    os.link(source, alias)
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    move = os.rename
+    hits = []
+
+    def swap(path, dest, **kwargs):
+        if dest == 'captured' and Path(path).name == source.name and not hits:
+            hits.append(True)
+            move(source.parent, root / 'saved')
+            source.parent.symlink_to(outside, target_is_directory=True)
+        return move(path, dest, **kwargs)
+
+    monkeypatch.setattr(os, 'rename', swap)
+    rename('s1e1')
+    assert hits and alias.exists()
+    assert alias.read_bytes() == (root / 'target.mkv').read_bytes()
+
+
+def test_inflight_cache_fill_after_rename(library, organize_env, monkeypatch):  # noqa: F811
+    from medusa.tv import series
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    show = organize_env['series']
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    hits = []
+
+    def construct(*args, **kwargs):
+        ep = Episode(*args, **kwargs)
+        if not hits:
+            hits.append(ep.location)
+            rename('s1e1')
+        return ep
+
+    show.episodes[1].pop(1)
+    monkeypatch.setattr(series, 'Episode', construct)
+    cached = show.get_episode(1, 1)
+    cached.name = 'New title'
+    cached.save_to_db()
+    assert hits == [str(source)] and target.exists() and not source.exists()
+    assert cached.location == _db_rows()[0]['location'] == str(target)
 
 
 def test_concurrent_locked_save_no_deadlock(library, organize_env, monkeypatch):  # noqa: F811

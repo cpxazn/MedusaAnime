@@ -113,7 +113,7 @@ from medusa.subtitles import (
     from_country_code_to_name,
 )
 from medusa.tv.base import Identifier, TV
-from medusa.tv.episode import Episode
+from medusa.tv.episode import Episode, episode_write_lock
 from medusa.tv.indexer import Indexer
 from medusa.tv.local_files import invalidate_local_file_inventory, reconcile_local_files
 
@@ -275,6 +275,7 @@ class Series(TV):
         self.default_ep_status = SKIPPED
         self._location = ''
         self.episodes = {}
+        self._rename_generation = 0
         self._prev_airdate_revision = None
         self._next_aired = 0
         self._release_groups = None
@@ -1095,15 +1096,20 @@ class Series(TV):
         elif no_create:
             return None
 
-        if filepath:
-            ep = Episode(self, season, episode, filepath)
-        else:
-            ep = Episode(self, season, episode)
-
-        if ep is not None and should_cache:
-            self.episodes[season][episode] = ep
-
-        return ep
+        # Construction can perform slow I/O. Do not hold the writer lock while
+        # loading, but never install a row read before a committed rename.
+        while True:
+            generation = self._rename_generation
+            ep = Episode(self, season, episode, filepath) if filepath else Episode(self, season, episode)
+            if ep is None or not should_cache:
+                return ep
+            with episode_write_lock(self.indexer, self.series_id):
+                current = self.episodes.setdefault(season, {}).get(episode)
+                if current is not None:
+                    return current
+                if generation == self._rename_generation:
+                    self.episodes[season][episode] = ep
+                    return ep
 
     def show_words(self):
         """Return all related words to show: preferred, undesired, ignore, require."""

@@ -139,12 +139,27 @@ def _prefix_digest(handle, remaining):
     return prefix.digest()
 
 
+class _CheckedWriter:
+    """copyfileobj ignores the return count of unbuffered writes."""
+
+    def __init__(self, handle):
+        self.handle = handle
+
+    def write(self, data):
+        count = self.handle.write(data)
+        if count != len(data):
+            raise OSError(errno.EIO, 'Short rename copy')
+        return count
+
+
 def _exclusive_copy(staged, target, info, original):
     fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'w+b', buffering=0) as out:
         try:
             staged.seek(0)
-            shutil.copyfileobj(staged, out)
+            shutil.copyfileobj(staged, _CheckedWriter(out))
+            if out.tell() != original.size or _stamp_fd(fd).size != original.size:
+                raise OSError('Incomplete exclusive copy')
             _copy_metadata(out, info)
             return _stamp_fd(fd)
         except OSError:
@@ -180,7 +195,7 @@ def _copy_across_devices(source, target, before, handle, digest, public, parent)
             try:
                 info = os.fstat(handle.fileno())
                 handle.seek(0)
-                shutil.copyfileobj(handle, staged)
+                shutil.copyfileobj(handle, _CheckedWriter(staged))
                 _copy_metadata(staged, info)
                 original = _stamp_fd(fd)
                 if _digest(staged, original) != digest or _stamp(source) != before:
@@ -242,13 +257,15 @@ def _verify(source, retained, target, after, digest, public):
         raise OSError('Concurrent change to {0} or {1}'.format(source, target))
 
 
-def _retire(source, retained, target, after, digest, public, *, rollback):
+def _retire(source, retained, target, after, digest, public, *, rollback, source_parent=None):
     """Only retire a verified duplicate. Preserve both names on ambiguous recovery."""
     try:
         _verify(source, retained, target, after, digest, public)
         if rollback:
             return _capture(target, after, digest, source, retained)
-        return _capture(source, retained, digest, public, after)
+        pinned = '/proc/self/fd/{0}/{1}'.format(source_parent, os.path.basename(source))
+        folder = _capture(pinned, retained, digest, public, after)
+        return os.path.join(os.path.dirname(source), os.path.basename(folder))
     except OSError as error:
         log.error('Manual recovery required; check {src} and {dst}: {error!r}',
                   {'src': source, 'dst': public, 'error': error})
@@ -320,6 +337,7 @@ def publish_group(root, moves):
             for source, target, before in moves:
                 _validate_inside_show_dir(source, root)
                 _validate_inside_show_dir(target, root, allow_missing_leaf=True)
+                directories.pin(os.path.dirname(os.path.abspath(source)), create=False)
                 parent = directories.pin(os.path.dirname(os.path.abspath(target)))
                 published.append(_link(source, target, before, parent))
                 directories.verify()
@@ -331,7 +349,8 @@ def publish_group(root, moves):
                 directories.rollback()
             raise
         for item in published:
-            folder = _retire(*item, rollback=False)
+            parent = directories.handles[os.path.dirname(os.path.abspath(item[0]))]
+            folder = _retire(*item, rollback=False, source_parent=parent)
             if folder:
                 state['captures'].append(folder)
             else:
