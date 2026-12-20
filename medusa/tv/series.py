@@ -936,7 +936,7 @@ class Series(TV):
 
         return {int(x['season']): int(x['number_of_episodes']) for x in results}
 
-    def get_all_episodes(self, season=None, has_location=False):
+    def get_all_episodes(self, season=None, has_location=False, for_rename=False):
         """Retrieve all episodes for this show given the specified filter.
 
         :param season:
@@ -944,6 +944,7 @@ class Series(TV):
         :param has_location:
         :type has_location: bool
         :return:
+        :param for_rename: Skip entire files with inconsistent cached ownership.
         :rtype: list of Episode
         """
         sql_selection = 'SELECT season, episode, location FROM tv_episodes WHERE indexer = ? AND showid = ?'
@@ -970,9 +971,15 @@ class Series(TV):
             if row['location'] and row['season'] is not None and row['episode'] is not None:
                 groups.setdefault((row['season'], row['location']), OrderedDict())[row['episode']] = None
 
+        conflicts = set()
         ep_list = []
         for row in results:
             cur_ep = self.get_episode(row['season'], row['episode'])
+            if for_rename and (not cur_ep or cur_ep.location != row['location']):
+                conflicts.add(row['location'])
+                if cur_ep:
+                    conflicts.add(cur_ep.location)
+                continue
             if not cur_ep:
                 continue
 
@@ -985,6 +992,9 @@ class Series(TV):
                             cur_ep.related_episodes.append(related_ep)
             ep_list.append(cur_ep)
 
+        if conflicts:
+            log.warning('Skipping rename for inconsistent episode locations in {show}', {'show': self.name})
+            return [ep for ep in ep_list if ep.location not in conflicts]
         return ep_list
 
     def get_episode(self, season=None, episode=None, filepath=None, no_create=False, absolute_number=None,

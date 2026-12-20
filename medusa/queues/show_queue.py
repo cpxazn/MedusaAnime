@@ -1004,7 +1004,7 @@ class QueueItemRename(ShowQueueItem):
 
         ep_obj_rename_list = []
 
-        ep_obj_list = self.show.get_all_episodes(has_location=True)
+        ep_obj_list = self.show.get_all_episodes(has_location=True, for_rename=True)
         for cur_ep_obj in ep_obj_list:
             # Only want to rename if we have a location
             if cur_ep_obj.location:

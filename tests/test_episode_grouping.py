@@ -50,3 +50,33 @@ def test_warm_grouping_cost(organize_env):  # noqa: F811
         assert all(e.related_episodes == [episodes[e.episode ^ 1]] for e in episodes)
         assert len(queries) == 1
         assert len(ticks) * 100 < size * 60
+
+
+def test_queue_skips_inconsistent_shared_file(organize_env):  # noqa: F811
+    from medusa.queues.show_queue import QueueItemRename
+
+    show = organize_env['series']
+    root = organize_env['show_root']
+    shared = root / 'shared.mkv'
+    shared.write_bytes(b'pair')
+    other = root / 'single.mkv'
+    other.write_bytes(b'single')
+    for n in (1, 2, 3):
+        _insert_episode(show, 1, n, shared if n < 3 else other)
+    cached = show.get_episode(1, 2)
+    cached._location = ''
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert [row['location'] for row in rows[:2]] == [str(shared)] * 2
+    assert shared.read_bytes() == b'pair'
+    assert cached.location == ''
+    assert not other.exists()
+    assert (root / rows[2]['location']).read_bytes() == b'single'
+
+    cached._location = str(shared)
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert rows[0]['location'] == rows[1]['location']
+    assert '1x01x02' in rows[0]['location']
+    assert (root / rows[0]['location']).read_bytes() == b'pair'
+    assert not shared.exists()
