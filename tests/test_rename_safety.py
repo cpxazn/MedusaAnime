@@ -764,6 +764,51 @@ def test_deferred_cleanup_checks_parent_identity(library, organize_env, monkeypa
     assert (original / 'keep' / 'data').read_bytes() == b'keep'
 
 
+def test_cleanup_overlap_preserves_replacement(library, organize_env, monkeypatch):  # noqa: F811
+    root = organize_env['show_root']
+    folder = root / 'Original'
+    folder.mkdir()
+    first = library(1, 'Original/one.mkv')
+    library(2, 'two.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target{}'.format(self.episode))
+
+    def replace(src, dst):
+        if Path(src) == first:
+            folder.rename(root / 'saved')
+            (folder / 'foreign').mkdir(parents=True)
+
+    monkeypatch.setattr(notifiers.synoindex_notifier, 'move_file', replace)
+    rename('s1e1', 's1e2')
+    assert (root / 'target1.mkv').exists() and (root / 'target2.mkv').exists()
+    assert (folder / 'foreign').is_dir()
+
+
+def test_cleanup_swap_before_removal(library, monkeypatch):  # noqa: F811
+    root = library(1, 'source.mkv').parent
+    victim = root / 'victim'
+    victim.mkdir()
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    move, remove = os.rename, os.rmdir
+    replacements = []
+
+    def swap(operation, name, *args, **kwargs):
+        if name == 'victim' and not replacements:
+            move(victim, root / 'saved')
+            victim.mkdir()
+            replacements.append(os.open(victim, os.O_DIRECTORY))
+        return operation(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'rmdir', lambda *a, **kw: swap(remove, *a, **kw))
+    monkeypatch.setattr(os, 'rename', lambda *a, **kw: swap(move, *a, **kw))
+    try:
+        rename('s1e1')
+        assert (root / 'target.mkv').exists() and (root / 'saved').is_dir()
+        assert replacements and os.fstat(replacements[0]).st_nlink > 0
+    finally:
+        for fd in replacements:
+            os.close(fd)
+
+
 def test_inflight_cache_fill_after_rename(library, organize_env, monkeypatch):  # noqa: F811
     from medusa.tv import series
     source = library(1, 'source.mkv')

@@ -318,7 +318,21 @@ class _Parents:
                 log.warning('Cannot remove rename directory {path}', {'path': path})
 
 
-def _remove_empty_children(path, parent):
+def _capture_empty_child(parent, name, expected):
+    # No public rmdir: another writer may replace the name after lstat.
+    base = '/proc/self/fd/{0}'.format(parent)
+    with _private(base) as (_, directory):
+        os.rename(name, 'captured', src_dir_fd=parent, dst_dir_fd=directory)
+        try:
+            if not os.path.samestat(expected, os.lstat('captured', dir_fd=directory)):
+                raise OSError('Directory changed during cleanup')
+            os.rmdir('captured', dir_fd=directory)
+        except BaseException:
+            _restore(directory, os.path.join(base, name))
+            raise
+
+
+def _remove_empty_children(path, parent, pending):
     from medusa import notifiers
 
     with os.scandir(parent) as entries:
@@ -329,11 +343,20 @@ def _remove_empty_children(path, parent):
         try:
             fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                _remove_empty_children(child, fd)
-                if not os.path.samestat(os.fstat(fd), os.lstat(name, dir_fd=parent)):
+                expected = os.fstat(fd)
+                if child in pending:
+                    # Already processed deepest first. Never descend into a
+                    # replacement through a second, overlapping cleanup root.
+                    if not os.path.samestat(expected, os.fstat(pending[child])):
+                        continue
+                else:
+                    _remove_empty_children(child, fd, pending)
+                with os.scandir(fd) as entries:
+                    if next(entries, None) is not None:
+                        continue
+                if not os.path.samestat(expected, os.lstat(name, dir_fd=parent)):
                     continue
-                # rmdir itself checks emptiness; never follow a replaced pathname.
-                os.rmdir(name, dir_fd=parent)
+                _capture_empty_child(parent, name, expected)
             finally:
                 os.close(fd)
         except OSError as error:
@@ -366,7 +389,7 @@ def defer_rename_cleanup():
                 fd = pending[path]
                 try:
                     if os.path.samestat(os.fstat(fd), os.lstat(path)):
-                        _remove_empty_children(path, fd)
+                        _remove_empty_children(path, fd, pending)
                 except OSError as error:
                     log.warning('Skipping rename cleanup at {path}: {error!r}', {'path': path, 'error': error})
 
