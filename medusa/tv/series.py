@@ -936,17 +936,20 @@ class Series(TV):
 
         return {int(x['season']): int(x['number_of_episodes']) for x in results}
 
-    def get_all_episodes(self, season=None, has_location=False, for_rename=False):
+    def get_all_episodes(self, season=None, has_location=False, for_rename=False, rename_plan=False):
         """Retrieve all episodes for this show given the specified filter.
 
         :param season:
         :type season: int or list of int
         :param has_location:
         :type has_location: bool
-        :return:
         :param for_rename: Skip entire files with inconsistent cached ownership.
-        :rtype: list of Episode
+        :param rename_plan: Return (persisted path, owners tuple) pairs for queued rename.
+        :return: The rename plan or a list of episodes in query order.
         """
+        if rename_plan:
+            for_rename = True
+            has_location = True
         sql_selection = 'SELECT season, episode, location FROM tv_episodes WHERE indexer = ? AND showid = ?'
         sql_args = [self.indexer, self.series_id]
 
@@ -991,12 +994,21 @@ class Series(TV):
                         if related_ep and related_ep.location == row['location']:
                             siblings.append(related_ep)
             cur_ep.related_episodes = siblings
-            ep_list.append(cur_ep)
+            ep_list.append((row['location'], cur_ep) if for_rename else cur_ep)
 
+        if not for_rename:
+            return ep_list
         if conflicts:
             log.warning('Skipping rename for inconsistent episode locations in {show}', {'show': self.name})
-            return [ep for ep in ep_list if ep.location not in conflicts]
-        return ep_list
+        # The same SELECT determines both membership and source. A mutable
+        # cached location can veto a group but must never redefine it.
+        if rename_plan:
+            owners = OrderedDict()
+            for location, episode in ep_list:
+                if location and location not in conflicts:
+                    owners.setdefault(location, []).append(episode)
+            return tuple((path, tuple(members)) for path, members in owners.items())
+        return [ep for location, ep in ep_list if location not in conflicts]
 
     def get_episode(self, season=None, episode=None, filepath=None, no_create=False, absolute_number=None,
                     air_date=None, should_cache=True):

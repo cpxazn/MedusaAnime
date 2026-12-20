@@ -151,6 +151,43 @@ def test_preview_during_formatting_cannot_change_pair_name(organize_env, monkeyp
     assert (root / rows[0]['location']).read_bytes() == b'pair'
 
 
+def test_preview_between_listing_and_queue_grouping(organize_env, monkeypatch):  # noqa: F811
+    from medusa.queues.show_queue import QueueItemRename
+    from medusa.server.api.v2.series_operation import SeriesOperationHandler
+
+    show = organize_env['series']
+    root = organize_env['show_root']
+    pair = root / 'duo.mkv'
+    pair.write_bytes(b'duo')
+    pair.with_suffix('.srt').write_bytes(b'sub')
+    for n in (1, 2):
+        _insert_episode(show, 1, n, pair)
+    single = root / 'single.mkv'
+    single.write_bytes(b'good')
+    _insert_episode(show, 1, 3, single)
+    handler = object.__new__(SeriesOperationHandler)
+    monkeypatch.setattr(handler, 'request', SimpleNamespace(body='{"type":"TEST_RENAME"}'), raising=False)
+    monkeypatch.setattr(handler, '_ok', lambda data: data)
+    listing = show.get_all_episodes
+    previews = []
+
+    def after_listing(*args, **kwargs):
+        result = listing(*args, **kwargs)
+        monkeypatch.setattr(show, 'get_all_episodes', listing)
+        show.get_episode(1, 2)._location = ''
+        previews.append(handler.post('tvdb101'))
+        assert not show.get_episode(1, 1).related_episodes
+        return result
+
+    monkeypatch.setattr(show, 'get_all_episodes', after_listing)
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert len(previews) == 1
+    assert [row['location'] for row in rows[:2]] == [str(pair)] * 2
+    assert pair.read_bytes() == b'duo' and pair.with_suffix('.srt').read_bytes() == b'sub'
+    assert not single.exists() and (root / rows[2]['location']).read_bytes() == b'good'
+
+
 def test_queue_snapshot_and_guard_use_same_owners(organize_env, monkeypatch):  # noqa: F811
     from medusa.queues.show_queue import QueueItemRename
     from medusa.server.api.v2.series_operation import SeriesOperationHandler

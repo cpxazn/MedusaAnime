@@ -1002,15 +1002,8 @@ class QueueItemRename(ShowQueueItem):
             )
             return
 
-        # Preview requests rebuild related_episodes on shared cache objects.
-        # Plan from the full owner list, never a mutable sibling list.
-        groups = {}
-        for episode in self.show.get_all_episodes(has_location=True, for_rename=True):
-            if episode.location:
-                groups.setdefault(episode.location, []).append(episode)
-
-        for location, owners in groups.items():
-            self._rename_group(location, tuple(owners))
+        for location, owners in self.show.get_all_episodes(rename_plan=True):
+            self._rename_group(location, owners)
 
         self.finish()
         ws.Message('QueueItemShow', self.to_json).push()
