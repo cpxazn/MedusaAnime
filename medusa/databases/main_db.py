@@ -130,6 +130,14 @@ class MainSanityCheck(db.DBSanityCheck):
             log.info(u'Missing idx_showid for TV Episodes table detected, fixing...')
             self.connection.action('CREATE INDEX idx_showid ON tv_episodes (showid);')
 
+        # Show IDs are only distinct within an indexer. Keep this non-unique:
+        # duplicate repair runs after index creation on upgraded libraries.
+        # The shorter key also supports episode_id (rowid) pagination without
+        # sorting every season or scanning unrelated indexers with the same ID.
+        self.connection.action('CREATE INDEX IF NOT EXISTS idx_episode_series ON tv_episodes(indexer, showid)')
+        self.connection.action('CREATE INDEX IF NOT EXISTS idx_episode_lookup '
+                               'ON tv_episodes(indexer, showid, season, episode)')
+
         if not self.connection.select("PRAGMA index_info('idx_status')"):
             log.info(u'Missing idx_status for TV Episodes table detected, fixing...')
             self.connection.action('CREATE INDEX idx_status ON tv_episodes (status, quality, season, episode, airdate)')

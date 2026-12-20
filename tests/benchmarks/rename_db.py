@@ -22,6 +22,7 @@ from pathlib import Path
 from time import perf_counter
 
 from medusa import db
+from medusa.databases.main_db import MainSanityCheck
 from medusa.server.api.v2.series_operation import _RenameBatch, _norm_path
 from medusa.tv.episode import Episode
 
@@ -73,6 +74,7 @@ def test_handler(library, monkeypatch, size, distributed, writes, vm):  # noqa: 
     con = db.DBConnection()
     connection = con.connection
     _seed(connection, size, distributed)
+    MainSanityCheck(con).fix_missing_table_indexes()
     mutex = _Mutex(db.db_locks[con.filename])
     monkeypatch.setitem(db.db_locks, con.filename, mutex)
     check = _RenameBatch._check_foreign_paths
