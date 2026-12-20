@@ -11,6 +11,7 @@ import time
 import traceback
 import warnings
 from builtins import str
+from copy import copy
 from datetime import date, datetime
 
 import knowit
@@ -1938,7 +1939,13 @@ class Episode(TV):
 
         # Concurrent previews can rebuild the cached sibling list during a move.
         siblings = list(self.related_episodes)
-        absolute_proper_path = os.path.normpath(os.path.join(self.series.location, self.proper_path()))
+        # proper_path reads and sorts related_episodes several times. A preview
+        # can change and restore the live list between ownership checks.
+        naming_episode = self
+        if guard is not None:
+            naming_episode = copy(self)
+            naming_episode.related_episodes = list(siblings)
+        absolute_proper_path = os.path.normpath(os.path.join(self.series.location, naming_episode.proper_path()))
         absolute_current_path_no_ext, file_ext = os.path.splitext(self.location)
         new_location = absolute_proper_path + file_ext
         absolute_current_path_no_ext_length = len(absolute_current_path_no_ext)

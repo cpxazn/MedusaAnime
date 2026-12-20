@@ -115,6 +115,42 @@ def test_preview_during_queue_cannot_split_pair(organize_env, monkeypatch):  # n
     assert len(previews) == 1 and len(previews[0]) == 1
 
 
+def test_preview_during_formatting_cannot_change_pair_name(organize_env, monkeypatch):  # noqa: F811
+    from medusa.queues.show_queue import QueueItemRename
+    from medusa.server.api.v2.series_operation import SeriesOperationHandler
+    from medusa.tv.episode import Episode
+
+    show = organize_env['series']
+    root = organize_env['show_root']
+    shared = root / 'pair.mkv'
+    shared.write_bytes(b'pair')
+    for number in (1, 2):
+        _insert_episode(show, 1, number, shared)
+    original = Episode.proper_path
+    previews = []
+
+    def format_during_preview(episode):
+        # Restore both owners before the post-discovery guard runs.
+        sibling = show.get_episode(1, 2)
+        sibling._location = ''
+        handler = object.__new__(SeriesOperationHandler)
+        monkeypatch.setattr(handler, 'request', SimpleNamespace(body='{"type":"TEST_RENAME"}'), raising=False)
+        monkeypatch.setattr(handler, '_ok', lambda data: data)
+        previews.append(handler.post('tvdb101'))
+        path = original(episode)
+        sibling._location = str(shared)
+        show.get_all_episodes(has_location=True, for_rename=True)
+        return path
+
+    monkeypatch.setattr(Episode, 'proper_path', format_during_preview)
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert len(previews) == 1 and not previews[0]
+    assert len(rows) == 2 and rows[0]['location'] == rows[1]['location']
+    assert '1x01x02' in rows[0]['location']
+    assert (root / rows[0]['location']).read_bytes() == b'pair'
+
+
 def test_queue_retains_planned_owners_during_move(organize_env, monkeypatch):  # noqa: F811
     from medusa import helpers
     from medusa.queues.show_queue import QueueItemRename

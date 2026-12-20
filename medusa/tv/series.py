@@ -983,13 +983,14 @@ class Series(TV):
             if not cur_ep:
                 continue
 
-            cur_ep.related_episodes = []
+            siblings = []
             if cur_ep.location and cur_ep.location == row['location']:
                 for number in groups.get((row['season'], row['location']), ()):
                     if number != cur_ep.episode:
                         related_ep = self.get_episode(row['season'], number)
                         if related_ep and related_ep.location == row['location']:
-                            cur_ep.related_episodes.append(related_ep)
+                            siblings.append(related_ep)
+            cur_ep.related_episodes = siblings
             ep_list.append(cur_ep)
 
         if conflicts:
