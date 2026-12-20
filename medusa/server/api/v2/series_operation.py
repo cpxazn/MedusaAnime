@@ -11,7 +11,7 @@ from functools import partial
 from medusa import app, db, helpers, notifiers, subtitles, ui, ws
 from medusa.helper.exceptions import ShowDirectoryNotFoundException
 from medusa.logger.adapters.style import BraceAdapter
-from medusa.rename_transaction import publish_group
+from medusa.rename_transaction import publication_supported, publish_group
 from medusa.season_discovery import AssociationIndex, _stamp
 from medusa.season_organizer import (
     OrganizeConflictError,
@@ -22,7 +22,7 @@ from medusa.season_organizer import (
 )
 from medusa.server.api.v2.base import BaseRequestHandler
 from medusa.server.api.v2.series import SeriesHandler
-from medusa.tv.episode import AbsoluteNumber, AirByDateNumber, Episode, EpisodeNumber, RelativeNumber
+from medusa.tv.episode import AbsoluteNumber, AirByDateNumber, Episode, EpisodeNumber, RelativeNumber, episode_write_lock
 from medusa.tv.series import Series, SeriesIdentifier
 
 from requests.compat import quote_plus
@@ -245,6 +245,19 @@ class _RenameBatch(object):
         self._pending_targets = list(zip([source] + companions, targets, stamps))
         return True
 
+    def _publish_cache(self, group, previews, destination):
+        # Re-read the live cache, not the detached previews. A waiting save
+        # may already own cached.lock, so do not take it under episode_write_lock.
+        for row, preview in zip(group, previews):
+            cached = self.series.episodes.get(row['season'], {}).get(row['episode'])
+            if cached is not None:
+                if not cached.dirty or cached._location == row['location']:
+                    cached._location = destination
+                if not cached.dirty:
+                    object.__setattr__(cached, 'file_size', preview.file_size)
+                    object.__setattr__(cached, 'hasnfo', preview.hasnfo)
+                    object.__setattr__(cached, 'hastbn', preview.hastbn)
+
     def _publish(self, key, group, objects, cleanup):
         moves = self._pending_targets
         source, destination, _ = moves[0]
@@ -298,7 +311,10 @@ class _RenameBatch(object):
                     if written:
                         verified += len(group)
 
-                self.con.mass_action(updates, expected_rowcount=1, transaction_check=check)
+                with episode_write_lock(*self.identity):
+                    self.con.mass_action(updates, expected_rowcount=1, transaction_check=check)
+                    state['committed'] = True
+                    self._publish_cache(group, previews, destination)
                 external, local = self.version
                 self.version = external, local + verified - len(group)
         except (OSError, OrganizeConflictError, ValueError, db.StaleRecordError) as error:
@@ -308,16 +324,6 @@ class _RenameBatch(object):
 
         self.expected = expected
         self.series.invalidate_prev_airdate()
-        for row, preview in zip(group, previews):
-            cached = self.series.episodes.get(row['season'], {}).get(row['episode'])
-            if cached is not None:
-                with cached.lock:
-                    if not cached.dirty or cached._location == row['location']:
-                        cached._location = destination
-                    if not cached.dirty:
-                        object.__setattr__(cached, 'file_size', preview.file_size)
-                        object.__setattr__(cached, 'hasnfo', preview.hasnfo)
-                        object.__setattr__(cached, 'hastbn', preview.hastbn)
         if state['retired']:
             cleanup.update(os.path.dirname(src) for src, _, _ in moves)
             self.index.apply_moves([(src, target) for src, target, _ in moves], captures=state['captures'])
@@ -472,6 +478,8 @@ class SeriesOperationHandler(BaseRequestHandler):
             except ShowDirectoryNotFoundException:
                 return self._bad_request("Can't rename episodes when the show dir is missing.")
 
+            if not publication_supported():
+                return self._bad_request('Safe episode rename requires Linux with /proc/self/fd.')
             batch = _RenameBatch(series)
             with batch.index.rename_session():
                 batch.run(episodes)

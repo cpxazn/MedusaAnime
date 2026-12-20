@@ -12,6 +12,7 @@ import traceback
 import warnings
 from builtins import str
 from datetime import date, datetime
+from threading import RLock
 
 import knowit
 
@@ -90,6 +91,16 @@ try:
     import xml.etree.cElementTree as ETree
 except ImportError:
     import xml.etree.ElementTree as ETree
+
+# Callers may hold TV.lock; take this before DB access and never take
+# TV.lock under it. Bound storage independently of library size.
+_WRITE_LOCKS = tuple(RLock() for _ in range(64))
+
+
+def episode_write_lock(indexer, series_id):
+    """Serialize full-row snapshots with API rename commit/cache publication."""
+    return _WRITE_LOCKS[hash((indexer, series_id)) % len(_WRITE_LOCKS)]
+
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
@@ -1383,39 +1394,40 @@ class Episode(TV):
                    'show': self.series.name,
                    'ep': episode_num(self.season, self.episode)})
 
-        new_value_dict = {
-            'indexerid': self.indexerid,
-            'name': self.name,
-            'description': self.description,
-            'subtitles': ','.join(self.subtitles),
-            'subtitles_searchcount': self.subtitles_searchcount,
-            'subtitles_lastsearch': self.subtitles_lastsearch,
-            'airdate': self.airdate.toordinal(),
-            'hasnfo': self.hasnfo,
-            'hastbn': self.hastbn,
-            'status': self.status,
-            'quality': self.quality,
-            'location': self.location,
-            'file_size': self.file_size,
-            'release_name': self.release_name,
-            'is_proper': self.is_proper,
-            'absolute_number': self.absolute_number,
-            'version': self.version,
-            'release_group': self.release_group,
-            'manually_searched': self.manually_searched,
-            'watched': self.watched,
-        }
+        with episode_write_lock(self.series.indexer, self.series.series_id):
+            new_value_dict = {
+                'indexerid': self.indexerid,
+                'name': self.name,
+                'description': self.description,
+                'subtitles': ','.join(self.subtitles),
+                'subtitles_searchcount': self.subtitles_searchcount,
+                'subtitles_lastsearch': self.subtitles_lastsearch,
+                'airdate': self.airdate.toordinal(),
+                'hasnfo': self.hasnfo,
+                'hastbn': self.hastbn,
+                'status': self.status,
+                'quality': self.quality,
+                'location': self.location,
+                'file_size': self.file_size,
+                'release_name': self.release_name,
+                'is_proper': self.is_proper,
+                'absolute_number': self.absolute_number,
+                'version': self.version,
+                'release_group': self.release_group,
+                'manually_searched': self.manually_searched,
+                'watched': self.watched,
+            }
 
-        control_value_dict = {
-            'indexer': self.series.indexer,
-            'showid': self.series.series_id,
-            'season': self.season,
-            'episode': self.episode,
-        }
+            control_value_dict = {
+                'indexer': self.series.indexer,
+                'showid': self.series.series_id,
+                'season': self.season,
+                'episode': self.episode,
+            }
 
-        # use a custom update/insert method to get the data into the DB
-        main_db_con = db.DBConnection()
-        main_db_con.upsert('tv_episodes', new_value_dict, control_value_dict)
+            # use a custom update/insert method to get the data into the DB
+            main_db_con = db.DBConnection()
+            main_db_con.upsert('tv_episodes', new_value_dict, control_value_dict)
         self.series.invalidate_prev_airdate()
 
         # Push an update with the updated episode to any open Web UIs through the WebSocket

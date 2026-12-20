@@ -4,11 +4,14 @@ import errno
 import logging
 import os
 import sqlite3
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from medusa import app, db, notifiers, rename_transaction
 from medusa.metadata.kodi import KODIMetadata
+from medusa.server.api.v2.series_operation import SeriesOperationHandler
 from medusa.tv.episode import Episode
 
 import pytest
@@ -373,12 +376,16 @@ def test_publication_boundary(library, organize_env, monkeypatch, fault, dirty):
         return publish(src, dst, *args, **kwargs)
 
     def at_link(src, dst, **kwargs):
-        if Path(dst) == target and fault == 'swap_source':
+        if 'dst_dir_fd' in kwargs:
+            destination = Path('/proc/self/fd/{0}'.format(kwargs['dst_dir_fd'])).resolve() / dst
+        else:
+            destination = Path(dst)
+        if destination == target and fault == 'swap_source':
             hit.append(True)
             source.rename(source.with_suffix('.saved'))
             source.write_bytes(b'foreign')
         link(src, dst, **kwargs)
-        if Path(dst) == target and fault in ('link', 'stage'):
+        if destination == target and fault in ('link', 'stage'):
             edit()
 
     def metadata(func, *args, **kwargs):
@@ -420,12 +427,13 @@ def test_swap_at_removal(library, monkeypatch, caplog, phase):  # noqa: F811
     hit = []
 
     def intercept(func, path, *args, **kwargs):
-        if phase != 'partial_clean' and Path(path) == victim and not hit:
+        public = Path(path).parent.resolve() / Path(path).name
+        if phase != 'partial_clean' and public == victim and not hit:
             hit.append(True)
             victim.rename(victim.with_suffix('.saved'))
             victim.write_bytes(b'foreign')
         result = func(path, *args, **kwargs)
-        if phase == 'occupied' and Path(path) == victim:
+        if phase == 'occupied' and public == victim:
             victim.write_bytes(b'new claimant')
         return result
 
@@ -507,3 +515,235 @@ def test_busy_commit_retry(library, organize_env, monkeypatch, writer):  # noqa:
         reader.close()
         raw.execute('PRAGMA busy_timeout={0}'.format(timeout))
         raw.execute('PRAGMA journal_mode={0}'.format(mode)).fetchone()
+
+
+@pytest.mark.parametrize('cache', ['clean', 'dirty', 'late', 'commit'])
+def test_concurrent_name_save(library, organize_env, monkeypatch, cache):  # noqa: F811
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    series = organize_env['series']
+    cached = series.get_episode(1, 1)
+    cached.reset_dirty()
+    if cache == 'dirty':
+        cached.name = 'Pending'
+    if cache == 'late':
+        del series.episodes[1][1]
+    publish, retire = rename_transaction._publish, rename_transaction._retire
+    mass_action, init = db.DBConnection.mass_action, db.DBConnection.__init__
+    snapshot = threading.Event()
+    saves = []
+
+    def load(*args, **kwargs):
+        nonlocal cached
+        cached = series.get_episode(1, 1)
+        return publish(*args, **kwargs)
+
+    def save():
+        cached.name = 'Updated'
+        cached.save_to_db()
+        saves.append(cached.location)
+
+    writer = threading.Thread(target=save, daemon=True)
+
+    def connect(self, *args, **kwargs):
+        # save_to_db has already copied location into its values before opening the DB.
+        if threading.current_thread() is writer:
+            snapshot.set()
+        init(self, *args, **kwargs)
+
+    def transaction(self, *args, **kwargs):
+        if not kwargs.get('transaction_check'):
+            return mass_action(self, *args, **kwargs)
+        check = kwargs['transaction_check']
+
+        def after_update(connection, written):
+            check(connection, written)
+            if written:
+                writer.start()
+                snapshot.wait(1)  # A coordinated writer may wait for cache publication.
+
+        kwargs['transaction_check'] = after_update
+        return mass_action(self, *args, **kwargs)
+
+    def before_retirement(*args, **kwargs):
+        if not kwargs['rollback']:
+            writer.start()
+            writer.join(3)
+        return retire(*args, **kwargs)
+
+    if cache == 'late':
+        monkeypatch.setattr(rename_transaction, '_publish', load)
+    if cache == 'commit':
+        monkeypatch.setattr(db.DBConnection, '__init__', connect)
+        monkeypatch.setattr(db.DBConnection, 'mass_action', transaction)
+    else:
+        monkeypatch.setattr(rename_transaction, '_retire', before_retirement)
+    rename('s1e1')
+    writer.join(3)
+    assert not writer.is_alive() and saves
+    row = db.DBConnection().selectOne('SELECT location, name FROM tv_episodes')
+    assert row['name'] == 'Updated'
+    assert target.read_bytes() == b'source.mkv' and not source.exists()
+    assert row['location'] == cached.location == str(target)
+
+
+@pytest.mark.parametrize('layout', ['existing', 'nested', 'new'])
+@pytest.mark.parametrize('copy', [False, True])
+def test_destination_ancestor_swap(library, monkeypatch, layout, copy):  # noqa: F811
+    source = library(1, 'source.mkv')
+    parent = source.parent / 'season'
+    outside = source.parent.parent / 'outside'
+    outside.mkdir()
+    if layout != 'new':
+        parent.mkdir()
+    if layout == 'nested':
+        (parent / 'sub').mkdir()
+        (outside / 'sub').mkdir()
+    path = 'season/sub/target' if layout == 'nested' else 'season/target'
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: path)
+    digest = rename_transaction._digest
+    moved = parent.with_name('moved')
+
+    def swap(*args):
+        result = digest(*args)
+        if not moved.exists():
+            parent.rename(moved)
+            parent.symlink_to(outside, target_is_directory=True)
+        return result
+
+    def no_links(*args, **kwargs):
+        raise OSError(errno.EPERM, 'no links')
+
+    if copy:
+        monkeypatch.setattr(rename_transaction, '_publish', no_links)
+    monkeypatch.setattr(rename_transaction, '_digest', swap)
+    rename('s1e1')
+    assert parent.is_symlink()
+    assert not list(outside.rglob('*.mkv')) and not list(moved.rglob('*.mkv'))
+    assert source.read_bytes() == b'source.mkv' and _db_rows()[0]['location'] == str(source)
+
+
+def test_unsupported_platform(library, monkeypatch):  # noqa: F811
+    source = library(1, 'source.mkv')
+    monkeypatch.setattr(rename_transaction, 'sys', SimpleNamespace(platform='darwin'))
+    handler = SimpleNamespace(request=SimpleNamespace(body='{"type":"RENAME_EPISODES","episodes":["s1e1"]}'),
+                              _bad_request=lambda reason: (400, reason), _created=lambda: (201, ''))
+    status, detail = SeriesOperationHandler.post(handler, 'tvdb101')
+    assert status == 400 and detail
+    assert source.read_bytes() == b'source.mkv' and _db_rows()[0]['location'] == str(source)
+
+
+@pytest.mark.parametrize('fault', ['space', 'metadata', 'collision', 'exclusive', 'foreign'])
+def test_owned_copy_cleanup(library, monkeypatch, fault):  # noqa: F811
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    metadata = rename_transaction._copy_metadata
+    hits = []
+
+    def no_links(src, dst, *args, **kwargs):
+        if fault == 'collision' and Path(src) != source:
+            target.write_bytes(b'foreign')
+            hits.append(True)
+            raise FileExistsError(errno.EEXIST, 'occupied')
+        raise OSError(errno.EPERM, 'no links')
+
+    def copy(src, dst):
+        dst.write(src.read(1))
+        hits.append(True)
+        raise OSError(errno.ENOSPC, 'full')
+
+    def fail_metadata(handle, info):
+        if fault == 'metadata' or target.exists():
+            if fault == 'foreign':
+                target.unlink()
+                target.write_bytes(b'foreign')
+            hits.append(True)
+            raise OSError(errno.EIO, 'metadata')
+        metadata(handle, info)
+
+    monkeypatch.setattr(rename_transaction, '_publish', no_links)
+    if fault == 'space':
+        monkeypatch.setattr(rename_transaction.shutil, 'copyfileobj', copy)
+    monkeypatch.setattr(rename_transaction, '_copy_metadata', fail_metadata)
+    rename('s1e1')
+    assert hits == [True]
+    assert source.read_bytes() == b'source.mkv' and _db_rows()[0]['location'] == str(source)
+    if fault in ('collision', 'foreign'):
+        assert target.read_bytes() == b'foreign'
+    else:
+        assert not target.exists()
+    assert not list(source.parent.glob('.medusa-rename-*'))
+
+
+def test_concurrent_locked_save_no_deadlock(library, organize_env, monkeypatch):  # noqa: F811
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    cached = organize_env['series'].get_episode(1, 1)
+    cached.reset_dirty()
+    mass_action = db.DBConnection.mass_action
+    held = threading.Event()
+    errors = []
+
+    def locked_save():
+        try:
+            with cached.lock:
+                held.set()
+                cached.name = 'Locked'
+                cached.save_to_db()
+        except BaseException as exc:  # pragma: no cover - assertion target
+            errors.append(exc)
+
+    writer = threading.Thread(target=locked_save, daemon=True)
+
+    def transaction(self, *args, **kwargs):
+        if not kwargs.get('transaction_check'):
+            return mass_action(self, *args, **kwargs)
+        check = kwargs['transaction_check']
+
+        def after_update(connection, written):
+            check(connection, written)
+            if written and not held.is_set():
+                writer.start()
+                assert held.wait(2)
+
+        kwargs['transaction_check'] = after_update
+        return mass_action(self, *args, **kwargs)
+
+    monkeypatch.setattr(db.DBConnection, 'mass_action', transaction)
+    rename('s1e1')
+    writer.join(3)
+    assert not writer.is_alive() and not errors
+    row = db.DBConnection().selectOne('SELECT location, name FROM tv_episodes')
+    assert row['name'] == 'Locked'
+    assert target.read_bytes() == b'source.mkv' and not source.exists()
+    assert row['location'] == cached.location == str(target)
+
+
+@pytest.mark.parametrize('phase', ['cache', 'callback'])
+def test_post_commit_failure_preserves_media(library, organize_env, monkeypatch, phase):  # noqa: F811
+    from medusa.server.api.v2.series_operation import _RenameBatch
+
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+
+    def boom(*args, **kwargs):
+        raise RuntimeError('post-commit failure')
+
+    if phase == 'cache':
+        monkeypatch.setattr(_RenameBatch, '_publish_cache', boom)
+    else:
+        monkeypatch.setattr(organize_env['series'], 'invalidate_prev_airdate', boom)
+
+    with pytest.raises(RuntimeError, match='post-commit failure'):
+        rename('s1e1')
+
+    assert target.read_bytes() == b'source.mkv'
+    assert _db_rows()[0]['location'] == str(target)
+    if phase == 'callback':
+        assert not source.exists()
+    else:
+        assert source.read_bytes() == b'source.mkv'

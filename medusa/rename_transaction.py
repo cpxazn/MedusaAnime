@@ -8,11 +8,11 @@ import shutil
 import stat
 import sys
 import tempfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from medusa.logger.adapters.style import BraceAdapter
 from medusa.season_discovery import _Stamp, _stamp
-from medusa.season_organizer import _OrganizeTransaction, _sync_dir, _validate_inside_show_dir
+from medusa.season_organizer import _sync_dir, _validate_inside_show_dir
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
@@ -21,11 +21,17 @@ _FALLBACK_ERRNOS = (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, 'EOP
 _NO_LINK_ERRNOS = (errno.EPERM, errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP))
 
 
-def _publish(source, target, handle):
+def publication_supported():
+    """Check platform prerequisites before starting a batch."""
+    return sys.platform == 'linux' and os.path.isdir('/proc/self/fd')
+
+
+def _publish(source, target, handle, parent):
     """Force linkat(AT_SYMLINK_FOLLOW) on a pinned Linux file, never the public source."""
     directory = os.open('/proc/self/fd', os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.link(str(handle.fileno()), target, src_dir_fd=directory, follow_symlinks=True)
+        os.link(str(handle.fileno()), os.path.basename(target), src_dir_fd=directory, dst_dir_fd=parent,
+                follow_symlinks=True)
     finally:
         os.close(directory)
 
@@ -72,7 +78,7 @@ def _private(parent):
                 raise OSError('Recovery directory changed')
             os.rmdir(folder)
         except OSError as error:
-            log.error('Manual recovery required at {path}: {error!r}', {'path': folder, 'error': error})
+            log.error('Manual recovery required at {path}: {error!r}', {'path': os.path.realpath(folder), 'error': error})
 
 
 def _restore(directory, path):
@@ -121,33 +127,40 @@ def _copy_metadata(handle, info):
     os.fsync(fd)
 
 
-def _exclusive_copy(staged, target, info):
+def _prefix_digest(handle, remaining):
+    handle.seek(0)
+    prefix = hashlib.sha256()
+    while remaining:
+        block = handle.read(min(remaining, 1024 * 1024))
+        if not block:
+            raise OSError('Partial file exceeds input')
+        prefix.update(block)
+        remaining -= len(block)
+    return prefix.digest()
+
+
+def _exclusive_copy(staged, target, info, original):
     fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     with os.fdopen(fd, 'w+b', buffering=0) as out:
-        staged.seek(0)
         try:
+            staged.seek(0)
             shutil.copyfileobj(staged, out)
+            _copy_metadata(out, info)
+            return _stamp_fd(fd)
         except OSError:
-            partial = _stamp_fd(fd)
-            out.close()
             try:
-                # Only discard an actual prefix of our copy, not arbitrary edits
-                # made to the exclusive output before the error surfaced.
-                staged.seek(0)
-                remaining = partial.size
-                prefix = hashlib.sha256()
-                while remaining:
-                    block = staged.read(min(remaining, 1024 * 1024))
-                    if not block:
-                        raise OSError('Partial file exceeds staged copy')
-                    prefix.update(block)
-                    remaining -= len(block)
-                _capture(target, partial, prefix.digest())
+                partial = _stamp_fd(fd)
+                prefix = _prefix_digest(staged, partial.size)
+                if _stamp_fd(staged.fileno()) != original:
+                    raise OSError('Staged input changed')
+                if _stamp(target) != partial or _digest(out, partial) != prefix:
+                    raise OSError('Exclusive output changed')
+                # FUSE may keep an unlinked open file in the recovery directory.
+                out.close()
+                _capture(target, partial, prefix)
             except OSError as error:
                 log.error('Manual recovery required at {path}: {error!r}', {'path': target, 'error': error})
             raise
-        _copy_metadata(out, info)
-        return _stamp_fd(fd)
 
 
 def _discard_stage(staged, directory, name, expected):
@@ -158,28 +171,37 @@ def _discard_stage(staged, directory, name, expected):
     os.unlink(name, dir_fd=directory)
 
 
-def _copy_across_devices(source, target, before, handle, digest):
+def _copy_across_devices(source, target, before, handle, digest, public, parent):
     # Stage privately on the target volume. Only the exclusive fallback streams publicly.
     with _private(os.path.dirname(target)) as (folder, directory):
         name = 'incoming.part'
         fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=directory)
         with os.fdopen(fd, 'w+b', buffering=0) as staged:
-            info = os.fstat(handle.fileno())
-            handle.seek(0)
-            shutil.copyfileobj(handle, staged)
-            _copy_metadata(staged, info)
-            original = _stamp_fd(fd)
-            if _digest(staged, original) != digest or _stamp(source) != before:
-                raise OSError('Incomplete or stale staged copy: {0}'.format(source))
             try:
-                _publish(os.path.join(folder, name), target, staged)
-            except OSError as error:
-                if error.errno not in _NO_LINK_ERRNOS:
-                    raise
+                info = os.fstat(handle.fileno())
+                handle.seek(0)
+                shutil.copyfileobj(handle, staged)
+                _copy_metadata(staged, info)
+                original = _stamp_fd(fd)
+                if _digest(staged, original) != digest or _stamp(source) != before:
+                    raise OSError('Incomplete or stale staged copy: {0}'.format(source))
                 try:
-                    return _exclusive_copy(staged, target, info)
-                finally:
+                    _publish(os.path.join(folder, name), public, staged, parent)
+                except OSError as error:
+                    if error.errno not in _NO_LINK_ERRNOS:
+                        raise
+                    result = _exclusive_copy(staged, target, info, original)
                     _discard_stage(staged, directory, name, original)
+                    return result
+            except OSError:
+                # Even private names can be replaced. Check both the inode and
+                # its bytes against the unchanged input before discarding it.
+                if not staged.closed:
+                    partial = _stamp_fd(fd)
+                    if (partial.links == 1 and _digest(staged, partial) == _prefix_digest(handle, partial.size)
+                            and _stamp_fd(handle.fileno()) == before):
+                        _discard_stage(staged, directory, name, partial)
+                raise
             linked = _stamp_fd(fd)
             if (linked._replace(changed=original.changed, links=original.links) != original
                     or linked.links != original.links + 1 or _stamp(target) != linked):
@@ -188,17 +210,18 @@ def _copy_across_devices(source, target, before, handle, digest):
     return original
 
 
-def _link(source, target, before):
+def _link(source, public, before, parent):
+    target = '/proc/self/fd/{0}/{1}'.format(parent, os.path.basename(public))
     with _open_read(source) as handle:
         digest = _digest(handle, before)
         if _stamp(source) != before:
             raise OSError('Source changed before rename: {0}'.format(source))
         try:
-            _publish(source, target, handle)
+            _publish(source, public, handle, parent)
         except OSError as error:
             if error.errno not in _FALLBACK_ERRNOS:
                 raise
-            original = _copy_across_devices(source, target, before, handle, digest)
+            original = _copy_across_devices(source, target, before, handle, digest, public, parent)
             retained = before
         else:
             original = before
@@ -211,54 +234,105 @@ def _link(source, target, before):
         with _open_read(target) as published:
             if _digest(published, after) != digest:
                 raise OSError('Publication edited; check recovery paths {0}, {1}'.format(source, target))
-    return source, retained, target, after, digest
+    return source, retained, target, after, digest, public
 
 
-def _verify(source, retained, target, after, digest):
+def _verify(source, retained, target, after, digest, public):
     if _stamp(source) != retained or _stamp(target) != after:
         raise OSError('Concurrent change to {0} or {1}'.format(source, target))
 
 
-def _retire(source, retained, target, after, digest, *, rollback):
+def _retire(source, retained, target, after, digest, public, *, rollback):
     """Only retire a verified duplicate. Preserve both names on ambiguous recovery."""
     try:
-        _verify(source, retained, target, after, digest)
+        _verify(source, retained, target, after, digest, public)
         if rollback:
             return _capture(target, after, digest, source, retained)
-        return _capture(source, retained, digest, target, after)
+        return _capture(source, retained, digest, public, after)
     except OSError as error:
         log.error('Manual recovery required; check {src} and {dst}: {error!r}',
-                  {'src': source, 'dst': target, 'error': error})
+                  {'src': source, 'dst': public, 'error': error})
+
+
+class _Parents:
+    """Keep directory handles alive through rollback, including newly created parents."""
+
+    def __init__(self, stack, root):
+        self.stack = stack
+        self.handles = {}
+        self.created = {}
+        self.root = os.path.abspath(root)
+        self.pin(self.root, create=False)
+
+    def pin(self, path, create=True):
+        if path in self.handles:
+            return self.handles[path]
+        parent, name = os.path.split(path)
+        base = self.pin(parent, create) if name else None
+        flags = os.O_DIRECTORY | os.O_NOFOLLOW
+        try:
+            fd = os.open(name or '/', flags, dir_fd=base)
+        except FileNotFoundError:
+            if not create or base is None:
+                raise
+            os.mkdir(name, dir_fd=base)
+            fd = os.open(name, flags, dir_fd=base)
+            self.stack.callback(os.close, fd)
+            self.created[path] = base
+            self.handles[path] = fd
+            os.fchmod(fd, stat.S_IMODE(os.fstat(base).st_mode))
+            return fd
+        self.stack.callback(os.close, fd)
+        self.handles[path] = fd
+        return fd
+
+    def verify(self):
+        for path, fd in self.handles.items():
+            if not os.path.samestat(os.fstat(fd), os.lstat(path)):
+                raise OSError('Destination directory changed: {0}'.format(path))
+
+    def rollback(self):
+        for path, base in reversed(list(self.created.items())):
+            name = os.path.basename(path)
+            try:
+                if os.path.samestat(os.fstat(self.handles[path]), os.lstat(name, dir_fd=base)):
+                    os.rmdir(name, dir_fd=base)
+            except OSError:
+                log.warning('Cannot remove rename directory {path}', {'path': path})
 
 
 @contextmanager
 def publish_group(root, moves):
     """Keep the entire source group available until the checked SQLite commit."""
-    if sys.platform != 'linux':
+    if not publication_supported():
         raise OSError('Pinned rename publication unavailable')
-    directories = _OrganizeTransaction(root)
     published = []
-    state = {'retired': True, 'captures': []}
+    state = {'retired': True, 'captures': [], 'committed': False}
+    with ExitStack() as stack:
+        directories = _Parents(stack, root)
 
-    def verify():
+        def verify():
+            directories.verify()
+            for item in published:
+                _verify(*item)
+
+        try:
+            for source, target, before in moves:
+                _validate_inside_show_dir(source, root)
+                _validate_inside_show_dir(target, root, allow_missing_leaf=True)
+                parent = directories.pin(os.path.dirname(os.path.abspath(target)))
+                published.append(_link(source, target, before, parent))
+                directories.verify()
+            yield verify, tuple(directories.created), state
+        except BaseException:
+            if not state['committed']:
+                for item in reversed(published):
+                    _retire(*item, rollback=True)
+                directories.rollback()
+            raise
         for item in published:
-            _verify(*item)
-
-    try:
-        for source, target, before in moves:
-            _validate_inside_show_dir(source, root)
-            _validate_inside_show_dir(target, root, allow_missing_leaf=True)
-            directories.ensure_season_dir(os.path.dirname(target))
-            published.append(_link(source, target, before))
-        yield verify, tuple(directories.created_dirs), state
-    except BaseException:
-        for item in reversed(published):
-            _retire(*item, rollback=True)
-        directories.rollback_published()
-        raise
-    for item in published:
-        folder = _retire(*item, rollback=False)
-        if folder:
-            state['captures'].append(folder)
-        else:
-            state['retired'] = False
+            folder = _retire(*item, rollback=False)
+            if folder:
+                state['captures'].append(folder)
+            else:
+                state['retired'] = False
