@@ -239,14 +239,16 @@ def test_foreign_race_and_ambiguous_recovery(library, organize_env, monkeypatch,
     if when in ('at_link', 'before_rollback'):
         monkeypatch.setattr(rename_transaction, '_publish', race_publish)
     else:
-        orig_move = os.rename
+        retire_attempts = []
+        orig_move = rename_transaction._move_noreplace
 
         def fail_retire(path, *args, **kwargs):
             if Path(path).resolve() == source:
+                retire_attempts.append(path)
                 raise PermissionError('cannot unlink source')
             return orig_move(path, *args, **kwargs)
 
-        monkeypatch.setattr(os, 'rename', fail_retire)
+        monkeypatch.setattr(rename_transaction, '_move_noreplace', fail_retire)
 
     with caplog.at_level(logging.WARNING):
         rename('s1e1')
@@ -266,6 +268,7 @@ def test_foreign_race_and_ambiguous_recovery(library, organize_env, monkeypatch,
         assert _db_rows()[0]['location'] == str(source)
         assert 'Manual recovery required' in caplog.text
     else:
+        assert len(retire_attempts) == 1
         assert _unbuffered_bytes(source) == b'source.mkv'
         assert _unbuffered_bytes(target) == b'source.mkv'
         assert not sidecar.exists()
