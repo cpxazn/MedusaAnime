@@ -4,6 +4,7 @@ import errno
 import logging
 import os
 import sqlite3
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -437,9 +438,9 @@ def test_swap_at_removal(library, monkeypatch, caplog, phase):  # noqa: F811
             victim.write_bytes(b'new claimant')
         return result
 
-    unlink, move = os.unlink, os.rename
+    unlink, move = os.unlink, rename_transaction._move_noreplace
     monkeypatch.setattr(os, 'unlink', lambda *a, **kw: intercept(unlink, *a, **kw))
-    monkeypatch.setattr(os, 'rename', lambda *a, **kw: intercept(move, *a, **kw))
+    monkeypatch.setattr(rename_transaction, '_move_noreplace', lambda *a, **kw: intercept(move, *a, **kw))
     if phase in ('rollback', 'occupied'):
         db.DBConnection().action('CREATE TEMP TRIGGER reject BEFORE UPDATE ON tv_episodes BEGIN SELECT RAISE(IGNORE); END')
     if phase.startswith('partial'):
@@ -722,17 +723,17 @@ def test_source_parent_swap_at_capture(library, organize_env, monkeypatch):  # n
     (outside / 'preserve').mkdir()
     os.link(source, alias)
     monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
-    move = os.rename
+    move_dir, move_noreplace = os.rename, rename_transaction._move_noreplace
     hits = []
 
-    def swap(path, dest, **kwargs):
+    def swap(path, dst_directory, dest, **kwargs):
         if dest == 'captured' and Path(path).name == source.name and not hits:
             hits.append(True)
-            move(source.parent, root / 'saved')
+            move_dir(source.parent, root / 'saved')
             source.parent.symlink_to(outside, target_is_directory=True)
-        return move(path, dest, **kwargs)
+        return move_noreplace(path, dst_directory, dest, **kwargs)
 
-    monkeypatch.setattr(os, 'rename', swap)
+    monkeypatch.setattr(rename_transaction, '_move_noreplace', swap)
     rename('s1e1')
     assert hits and alias.exists()
     assert (outside / 'preserve').is_dir()
@@ -805,18 +806,18 @@ def test_cleanup_swap_before_removal(library, monkeypatch, rollback):  # noqa: F
     else:
         victim.mkdir()
         monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
-    move, remove = os.rename, os.rmdir
+    move, remove = rename_transaction._move_noreplace, os.rmdir
     replacements = []
 
     def swap(operation, name, *args, **kwargs):
         if name == 'victim' and not replacements:
-            move(victim, root / 'saved')
+            os.rename(victim, root / 'saved')
             victim.mkdir()
             replacements.append(os.open(victim, os.O_DIRECTORY))
         return operation(name, *args, **kwargs)
 
     monkeypatch.setattr(os, 'rmdir', lambda *a, **kw: swap(remove, *a, **kw))
-    monkeypatch.setattr(os, 'rename', lambda *a, **kw: swap(move, *a, **kw))
+    monkeypatch.setattr(rename_transaction, '_move_noreplace', lambda *a, **kw: swap(move, *a, **kw))
     try:
         rename('s1e1')
         media = root / ('source.mkv' if rollback else 'target.mkv')
@@ -922,3 +923,108 @@ def test_post_commit_failure_preserves_media(library, organize_env, monkeypatch,
         assert not source.exists()
     else:
         assert source.read_bytes() == b'source.mkv'
+
+
+@pytest.mark.parametrize('stage', ['after_mkdtemp', 'after_open', 'empty_child'])
+def test_recovery_dir_collision_preserves_foreign_captured(library, organize_env, monkeypatch, caplog, stage):  # noqa: F811
+    root = organize_env['show_root']
+    if stage == 'empty_child':
+        (root / 'Original').mkdir()
+        source = library(1, 'Original/source.mkv')
+        (root / 'Original' / 'empty').mkdir()
+        monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+        scope = root / 'Original'
+    else:
+        source = library(1, 'source.mkv')
+        target = source.with_name('target.mkv')
+        monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+        db.DBConnection().action('CREATE TEMP TRIGGER reject BEFORE UPDATE ON tv_episodes BEGIN SELECT RAISE(IGNORE); END')
+        scope = source.parent
+
+    mkdtemp = tempfile.mkdtemp
+    move_noreplace = rename_transaction._move_noreplace
+    hits = []
+
+    def hijack_mkdtemp(*args, **kwargs):
+        created = Path(mkdtemp(*args, **kwargs))
+        ready = stage != 'empty_child' or not source.exists()
+        if ready and not hits and created.name.startswith('.medusa-rename-'):
+            hits.append(created)
+            real = created.resolve()
+            real.rename(real.with_name(real.name + '.orig'))
+            real.mkdir(mode=0o700)
+            (real / 'captured').write_bytes(b'foreign')
+        return str(created)
+
+    def inject_captured(src_path, dst_directory, dst_name, **kwargs):
+        if dst_name == 'captured' and not hits:
+            hits.append(dst_directory)
+            Path('/proc/self/fd/{0}/{1}'.format(dst_directory, dst_name)).write_bytes(b'foreign')
+        return move_noreplace(src_path, dst_directory, dst_name, **kwargs)
+
+    if stage == 'after_open':
+        monkeypatch.setattr(rename_transaction, '_move_noreplace', inject_captured)
+    else:
+        monkeypatch.setattr(rename_transaction.tempfile, 'mkdtemp', hijack_mkdtemp)
+
+    rename('s1e1')
+    assert hits
+    captured, = scope.glob('.medusa-rename-*/captured')
+    assert captured.read_bytes() == b'foreign'
+    if stage == 'empty_child':
+        assert (root / 'target.mkv').read_bytes() == b'Original/source.mkv'
+        assert (root / 'Original' / 'empty').is_dir()
+    else:
+        assert source.read_bytes() == b'source.mkv'
+        assert target.read_bytes() == b'source.mkv'
+        assert _db_rows()[0]['location'] == str(source)
+        assert 'Manual recovery required' in caplog.text
+        if stage == 'after_open':
+            assert str(captured.parent) in caplog.text
+
+
+@pytest.mark.parametrize('stage', ['before_lstat', 'nonempty_before_rmdir'])
+def test_recovery_dir_swap_before_removal_preserves_replacement(library, monkeypatch, caplog, stage):  # noqa: F811
+    source = library(1, 'source.mkv')
+    target = source.with_name('target.mkv')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+    unlink, rmdir = os.unlink, os.rmdir
+    replacements = []
+    victims = []
+
+    def swap_on_unlink(path, *args, **kwargs):
+        result = unlink(path, *args, **kwargs)
+        if path == 'captured' and 'dir_fd' in kwargs and not replacements:
+            victim = Path('/proc/self/fd/{0}'.format(kwargs['dir_fd'])).resolve()
+            victim.rename(source.parent / 'saved_recovery')
+            victim.mkdir(mode=0o700)
+            victims.append(victim)
+            replacements.append(os.open(victim, os.O_DIRECTORY))
+        return result
+
+    def swap_on_rmdir(name, *args, **kwargs):
+        if isinstance(name, str) and name.startswith('.medusa-rename-') and 'dir_fd' in kwargs and not replacements:
+            victim = Path('/proc/self/fd/{0}'.format(kwargs['dir_fd'])).resolve() / name
+            victim.rename(source.parent / 'saved_recovery')
+            victim.mkdir(mode=0o700)
+            (victim / 'keep').write_bytes(b'foreign')
+            victims.append(victim)
+            replacements.append(os.open(victim, os.O_DIRECTORY))
+        return rmdir(name, *args, **kwargs)
+
+    if stage == 'before_lstat':
+        monkeypatch.setattr(os, 'unlink', swap_on_unlink)
+    else:
+        monkeypatch.setattr(os, 'rmdir', swap_on_rmdir)
+
+    try:
+        rename('s1e1')
+        assert replacements and os.fstat(replacements[0]).st_nlink > 0
+        assert target.read_bytes() == b'source.mkv' and not source.exists()
+        assert _db_rows()[0]['location'] == str(target)
+        assert 'Manual recovery required' in caplog.text and str(victims[0]) in caplog.text
+        if stage == 'nonempty_before_rmdir':
+            assert (victims[0] / 'keep').read_bytes() == b'foreign'
+    finally:
+        for fd in replacements:
+            os.close(fd)

@@ -19,6 +19,7 @@ log.logger.addHandler(logging.NullHandler())
 
 _FALLBACK_ERRNOS = (errno.EXDEV, errno.EPERM, errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP))
 _NO_LINK_ERRNOS = (errno.EPERM, errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP))
+_NO_RENAMEAT2_ERRNOS = (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, getattr(errno, 'EOPNOTSUPP', errno.ENOTSUP))
 
 
 def publication_supported():
@@ -60,43 +61,99 @@ def _open_read(path, directory=None):
     return os.fdopen(fd, 'rb', buffering=0)
 
 
+def _open_parent(parent):
+    if parent.startswith('/proc/self/fd/'):
+        tail = parent[len('/proc/self/fd/'):]
+        if tail.isdigit():
+            return os.dup(int(tail))
+    return os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
 @contextmanager
 def _private(parent):
     """Never recursively clean a recovery directory, even after an exception."""
-    folder = tempfile.mkdtemp(prefix='.medusa-rename-', dir=parent)
-    fd = os.open(folder, os.O_DIRECTORY | os.O_NOFOLLOW)
+    parent_fd = _open_parent(parent)
+    folder = None
+    name = None
+    fd = None
     info = None
+    verified = False
+    location = None
     try:
+        pinned = '/proc/self/fd/{0}'.format(parent_fd)
+        folder = tempfile.mkdtemp(prefix='.medusa-rename-', dir=pinned)
+        name = os.path.basename(folder)
+        location = os.path.join(os.path.realpath(pinned), name)
+        fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
         info = os.fstat(fd)
         if info.st_mode & 0o077 or info.st_uid != os.geteuid():
-            raise OSError('Private rename directory unavailable')
-        yield folder, fd
+            raise OSError('Private rename directory unavailable: {0}'.format(location))
+        if not os.path.samestat(info, os.lstat(name, dir_fd=parent_fd)):
+            raise OSError('Private rename directory changed: {0}'.format(location))
+        verified = True
+        yield location, fd
     finally:
-        os.close(fd)
         try:
-            if info is None or not os.path.samestat(info, os.lstat(folder)):
-                raise OSError('Recovery directory changed')
-            os.rmdir(folder)
-        except OSError as error:
-            log.error('Manual recovery required at {path}: {error!r}', {'path': os.path.realpath(folder), 'error': error})
+            if fd is not None:
+                os.close(fd)
+            if verified:
+                try:
+                    if not os.path.samestat(info, os.lstat(name, dir_fd=parent_fd)):
+                        raise OSError('Recovery directory changed')
+                    # POSIX/Linux has no inode-pinned rmdir; non-empty swaps fail with ENOTEMPTY.
+                    os.rmdir(name, dir_fd=parent_fd)
+                except OSError as error:
+                    log.error('Manual recovery required at {path}: {error!r}',
+                              {'path': location or folder, 'error': error})
+        finally:
+            os.close(parent_fd)
+
+
+def _renameat2_noreplace(src_dir_fd, src_path, dst_dir_fd, dst_path):
+    import ctypes
+    try:
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError:
+        return errno.ENOSYS
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(src_dir_fd, os.fsencode(src_path), dst_dir_fd, os.fsencode(dst_path), 1):
+        return ctypes.get_errno()
+    return 0
+
+
+def _move_noreplace(src_path, dst_directory, dst_name, *, src_dir_fd=None):
+    src_fd = -100 if src_dir_fd is None else src_dir_fd
+    error = _renameat2_noreplace(src_fd, src_path, dst_directory, dst_name)
+    if error == 0:
+        return
+    if error == errno.EEXIST:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_name)
+    if error not in _NO_RENAMEAT2_ERRNOS:
+        raise OSError(error, os.strerror(error), src_path, None, dst_name)
+    try:
+        os.lstat(dst_name, dir_fd=dst_directory)
+    except FileNotFoundError:
+        pass
+    else:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_name)
+    os.rename(src_path, dst_name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_directory)
 
 
 def _restore(directory, path):
     # renameat2(RENAME_NOREPLACE) also restores symlinks without following them.
     # If unsupported or occupied, leave the captured entry for manual recovery.
-    import ctypes
-    try:
-        restore = ctypes.CDLL(None, use_errno=True).renameat2
-    except AttributeError:
-        raise OSError('No atomic no-replace restore available')
-    if restore(directory, b'captured', -100, os.fsencode(path), 1):
-        raise OSError(ctypes.get_errno(), 'Cannot safely restore captured entry', path)
+    error = _renameat2_noreplace(directory, 'captured', -100, path)
+    if error:
+        if error == errno.ENOSYS:
+            raise OSError('No atomic no-replace restore available')
+        raise OSError(error, 'Cannot safely restore captured entry', path)
 
 
 def _capture(path, expected, digest, other=None, survivor=None):
     """Move out of the public namespace first. Only unlink inside our pinned directory."""
     with _private(os.path.dirname(path)) as (folder, directory):
-        os.rename(path, 'captured', dst_dir_fd=directory)
+        _move_noreplace(path, directory, 'captured')
         try:
             if not stat.S_ISREG(os.lstat('captured', dir_fd=directory).st_mode):
                 raise OSError('Unexpected recovery entry')
@@ -327,7 +384,7 @@ def _capture_empty_child(parent, name, expected):
     # No public rmdir: another writer may replace the name after lstat.
     base = '/proc/self/fd/{0}'.format(parent)
     with _private(base) as (_, directory):
-        os.rename(name, 'captured', src_dir_fd=parent, dst_dir_fd=directory)
+        _move_noreplace(name, directory, 'captured', src_dir_fd=parent)
         try:
             if not os.path.samestat(expected, os.lstat('captured', dir_fd=directory)):
                 raise OSError('Directory changed during cleanup')

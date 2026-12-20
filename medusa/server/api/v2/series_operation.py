@@ -314,7 +314,7 @@ class _RenameBatch(object):
                 with episode_write_lock(*self.identity):
                     self.con.mass_action(updates, expected_rowcount=1, transaction_check=check)
                     state['committed'] = True
-                    self.series._rename_generation += 1
+                    self.series._rename_generation = getattr(self.series, '_rename_generation', 0) + 1
                     self._publish_cache(group, previews, destination)
                 external, local = self.version
                 self.version = external, local + verified - len(group)

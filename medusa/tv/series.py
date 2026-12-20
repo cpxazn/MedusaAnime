@@ -1099,7 +1099,7 @@ class Series(TV):
         # Construction can perform slow I/O. Do not hold the writer lock while
         # loading, but never install a row read before a committed rename.
         while True:
-            generation = self._rename_generation
+            generation = getattr(self, '_rename_generation', 0)
             ep = Episode(self, season, episode, filepath) if filepath else Episode(self, season, episode)
             if ep is None or not should_cache:
                 return ep
@@ -1107,7 +1107,7 @@ class Series(TV):
                 current = self.episodes.setdefault(season, {}).get(episode)
                 if current is not None:
                     return current
-                if generation == self._rename_generation:
+                if generation == getattr(self, '_rename_generation', 0):
                     self.episodes[season][episode] = ep
                     return ep
 
