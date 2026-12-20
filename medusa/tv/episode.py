@@ -1936,6 +1936,8 @@ class Episode(TV):
                         {'id': self.indexerid, 'location': self.location})
             return
 
+        # Concurrent previews can rebuild the cached sibling list during a move.
+        siblings = list(self.related_episodes)
         absolute_proper_path = os.path.normpath(os.path.join(self.series.location, self.proper_path()))
         absolute_current_path_no_ext, file_ext = os.path.splitext(self.location)
         new_location = absolute_proper_path + file_ext
@@ -1976,7 +1978,10 @@ class Episode(TV):
             }
         )
 
-        # API batches must confirm ownership after discovery.
+        if guard is not None and sorted(id(ep) for ep in siblings) != sorted(id(ep) for ep in self.related_episodes):
+            log.warning('Skipping rename: ownership or paths changed for {location}', {'location': self.location})
+            return
+        # Guarded batches must confirm ownership after discovery.
         if guard is not None and not guard(self, new_location, related_files):
             log.warning('Skipping rename: ownership or paths changed for {location}', {'location': self.location})
             return
@@ -2013,17 +2018,17 @@ class Episode(TV):
         with self.lock:
             if result:
                 self.location = new_location
-                for rel_ep in self.related_episodes:
+                for rel_ep in siblings:
                     rel_ep.location = new_location
 
         # in case something changed with the metadata just do a quick check
-        for cur_ep in [self] + self.related_episodes:
+        for cur_ep in [self] + siblings:
             cur_ep.check_for_meta_files()
 
         # save any changes to the database
         sql_l = []
         with self.lock:
-            for rel_ep in [self] + self.related_episodes:
+            for rel_ep in [self] + siblings:
                 sql_l.append(rel_ep.get_sql())
 
         if sql_l:

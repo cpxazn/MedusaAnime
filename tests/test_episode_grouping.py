@@ -80,3 +80,78 @@ def test_queue_skips_inconsistent_shared_file(organize_env):  # noqa: F811
     assert '1x01x02' in rows[0]['location']
     assert (root / rows[0]['location']).read_bytes() == b'pair'
     assert not shared.exists()
+
+
+def test_preview_during_queue_cannot_split_pair(organize_env, monkeypatch):  # noqa: F811
+    from medusa.queues.show_queue import QueueItemRename
+    from medusa.server.api.v2.series_operation import SeriesOperationHandler
+    from medusa.tv.episode import Episode
+
+    show = organize_env['series']
+    root = organize_env['show_root']
+    first, shared = root / 'first.mkv', root / 'shared.mkv'
+    first.write_bytes(b'first')
+    shared.write_bytes(b'pair')
+    for number in (1, 2, 3):
+        _insert_episode(show, 1, number, first if number == 1 else shared)
+    original = Episode.rename
+    previews = []
+
+    def rename(episode, **kwargs):
+        original(episode, **kwargs)
+        if episode.episode == 1:
+            show.get_episode(1, 3)._location = ''
+            handler = object.__new__(SeriesOperationHandler)
+            monkeypatch.setattr(handler, 'request', SimpleNamespace(body='{"type":"TEST_RENAME"}'), raising=False)
+            monkeypatch.setattr(handler, '_ok', lambda data: data)
+            previews.append(handler.post('tvdb101'))
+
+    monkeypatch.setattr(Episode, 'rename', rename)
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert not first.exists() and (root / rows[0]['location']).read_bytes() == b'first'
+    assert [row['location'] for row in rows[1:]] == [str(shared)] * 2
+    assert shared.read_bytes() == b'pair'
+    assert len(previews) == 1 and len(previews[0]) == 1
+
+
+def test_queue_retains_planned_owners_during_move(organize_env, monkeypatch):  # noqa: F811
+    from medusa import helpers
+    from medusa.queues.show_queue import QueueItemRename
+
+    show = organize_env['series']
+    root = organize_env['show_root']
+    shared = root / 'pair.mkv'
+    shared.write_bytes(b'pair')
+    for n in (1, 2):
+        _insert_episode(show, 1, n, shared)
+    original = helpers.rename_ep_file
+
+    def move(*args, **kwargs):
+        result = original(*args, **kwargs)
+        show.get_episode(1, 1).related_episodes = []
+        return result
+
+    monkeypatch.setattr(helpers, 'rename_ep_file', move)
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert not shared.exists()
+    assert rows[0]['location'] == rows[1]['location']
+    assert (root / rows[0]['location']).read_bytes() == b'pair'
+
+
+def test_queue_allows_three_episode_group_when_query_unsorted(organize_env):  # noqa: F811
+    from medusa.queues.show_queue import QueueItemRename
+
+    show = organize_env['series']
+    root = organize_env['show_root']
+    shared = root / 'trio.mkv'
+    shared.write_bytes(b'trio')
+    for n in (3, 2, 1):
+        _insert_episode(show, 1, n, shared)
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert not shared.exists()
+    assert len({row['location'] for row in rows}) == 1
+    assert '1x01x02x03' in rows[0]['location']
+    assert (root / rows[0]['location']).read_bytes() == b'trio'
