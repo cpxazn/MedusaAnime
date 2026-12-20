@@ -11,7 +11,7 @@ from functools import partial
 from medusa import app, db, helpers, notifiers, subtitles, ui, ws
 from medusa.helper.exceptions import ShowDirectoryNotFoundException
 from medusa.logger.adapters.style import BraceAdapter
-from medusa.rename_transaction import publication_supported, publish_group
+from medusa.rename_transaction import defer_rename_cleanup, publication_supported, publish_group
 from medusa.season_discovery import AssociationIndex, _stamp
 from medusa.season_organizer import (
     OrganizeConflictError,
@@ -263,7 +263,7 @@ class _RenameBatch(object):
         source, destination, _ = moves[0]
         expected = {row['episode_id']: dict(row, location=destination) for row in group}
         try:
-            with publish_group(self.root, moves) as (verify, created_dirs, state):
+            with publish_group(self.root, moves, cleanup) as (verify, created_dirs, state):
                 # No SQLite write lock during copies. Revalidate a changed snapshot before BEGIN.
                 if self._version() != self.version:
                     self._discover()
@@ -326,7 +326,6 @@ class _RenameBatch(object):
         self.expected = expected
         self.series.invalidate_prev_airdate()
         if state['retired']:
-            cleanup.update(os.path.dirname(src) for src, _, _ in moves)
             self.index.apply_moves([(src, target) for src, target, _ in moves], captures=state['captures'])
         else:
             self.index.invalidate()
@@ -391,7 +390,7 @@ class _RenameBatch(object):
             if self._version() != self.version:
                 self._discover()
 
-        with helpers.defer_empty_folder_cleanup() as cleanup:
+        with defer_rename_cleanup() as cleanup:
             for key, group, before, objects in ready:
                 self.index.refresh_if_stale()
                 episode = objects[0]

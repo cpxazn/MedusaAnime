@@ -719,6 +719,7 @@ def test_source_parent_swap_at_capture(library, organize_env, monkeypatch):  # n
     outside = root.parent / 'outside'
     outside.mkdir()
     alias = outside / source.name
+    (outside / 'preserve').mkdir()
     os.link(source, alias)
     monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
     move = os.rename
@@ -734,7 +735,33 @@ def test_source_parent_swap_at_capture(library, organize_env, monkeypatch):  # n
     monkeypatch.setattr(os, 'rename', swap)
     rename('s1e1')
     assert hits and alias.exists()
+    assert (outside / 'preserve').is_dir()
     assert alias.read_bytes() == (root / 'target.mkv').read_bytes()
+
+
+@pytest.mark.parametrize('replace', [False, True])
+def test_deferred_cleanup_checks_parent_identity(library, organize_env, monkeypatch, replace):  # noqa: F811
+    root = organize_env['show_root']
+    folder = root / 'Original'
+    folder.mkdir()
+    library(1, 'Original/source.mkv')
+    (folder / 'empty').mkdir()
+    (folder / 'keep').mkdir()
+    (folder / 'keep' / 'data').write_bytes(b'keep')
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: 'target')
+
+    def after_move(*args):
+        if replace:
+            folder.rename(root / 'saved')
+            folder.mkdir()
+            (folder / 'empty').mkdir()
+
+    monkeypatch.setattr(notifiers.synoindex_notifier, 'move_file', after_move)
+    rename('s1e1')
+    assert (root / 'target.mkv').exists()
+    assert (folder / 'empty').is_dir() == replace
+    original = root / 'saved' if replace else folder
+    assert (original / 'keep' / 'data').read_bytes() == b'keep'
 
 
 def test_inflight_cache_fill_after_rename(library, organize_env, monkeypatch):  # noqa: F811

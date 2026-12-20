@@ -318,8 +318,61 @@ class _Parents:
                 log.warning('Cannot remove rename directory {path}', {'path': path})
 
 
+def _remove_empty_children(path, parent):
+    from medusa import notifiers
+
+    with os.scandir(parent) as entries:
+        children = [entry.name for entry in entries if not entry.name.startswith('.medusa-rename-')
+                    and entry.is_dir(follow_symlinks=False)]
+    for name in children:
+        child = os.path.join(path, name)
+        try:
+            fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                _remove_empty_children(child, fd)
+                if not os.path.samestat(os.fstat(fd), os.lstat(name, dir_fd=parent)):
+                    continue
+                # rmdir itself checks emptiness; never follow a replaced pathname.
+                os.rmdir(name, dir_fd=parent)
+            finally:
+                os.close(fd)
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                log.warning('Skipping rename cleanup at {path}: {error!r}', {'path': child, 'error': error})
+        else:
+            notifiers.synoindex_notifier.deleteFolder(child)
+
+
 @contextmanager
-def publish_group(root, moves):
+def defer_rename_cleanup():
+    """Keep one handle per source parent until the end of this batch."""
+    with ExitStack() as stack:
+        pending = {}
+
+        def remember(parents):
+            for path, fd in parents.items():
+                if path not in pending:
+                    try:
+                        pending[path] = os.dup(fd)
+                    except OSError:
+                        log.warning('Cannot pin rename cleanup directory {path}', {'path': path})
+                    else:
+                        stack.callback(os.close, pending[path])
+
+        try:
+            yield remember
+        finally:
+            for path in sorted(pending, key=len, reverse=True):
+                fd = pending[path]
+                try:
+                    if os.path.samestat(os.fstat(fd), os.lstat(path)):
+                        _remove_empty_children(path, fd)
+                except OSError as error:
+                    log.warning('Skipping rename cleanup at {path}: {error!r}', {'path': path, 'error': error})
+
+
+@contextmanager
+def publish_group(root, moves, cleanup=None):
     """Keep the entire source group available until the checked SQLite commit."""
     if not publication_supported():
         raise OSError('Pinned rename publication unavailable')
@@ -355,3 +408,6 @@ def publish_group(root, moves):
                 state['captures'].append(folder)
             else:
                 state['retired'] = False
+        if state['retired'] and cleanup is not None:
+            paths = {os.path.dirname(os.path.abspath(item[0])) for item in published}
+            cleanup({path: directories.handles[path] for path in paths})
