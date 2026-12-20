@@ -102,13 +102,12 @@ class RenameEvents:
         # Never accept unpaired events for ordinary rename callers.
         attrib_budget = Counter()
         if captures:
-            creates = [self._event(dst, 0x100, 0) for _, dst in moves]
-            # Match each private directory by exact name, not a wildcard prefix.
-            if len(captures) != len(moves):
-                return False
-            for (src, _), folder in zip(moves, captures):
-                creates.extend((self._event(folder, 0x40000100, 0), self._event(src, _FROM, 0),
-                                self._event(folder, 0x40000200, 0)))
+            recovery_dir, recovery_created = captures
+            creates = []
+            if recovery_created and os.path.dirname(recovery_dir) in self.watches:
+                creates.append(self._event(recovery_dir, 0x40000100, 0))
+            creates.extend(self._event(dst, 0x100, 0) for _, dst in moves)
+            creates.extend(self._event(src, _FROM, 0) for src, _ in moves)
             expected = iter(creates)
             # Linking and unlinking a watched regular file updates nlink/ctime (IN_ATTRIB).
             for src, _ in moves:

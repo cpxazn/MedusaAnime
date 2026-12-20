@@ -266,6 +266,21 @@ class AssociationIndex:
                     self.invalidate(touched)
                     return
                 directory.stamp = stamp
+            if captures:
+                recovery_dir, _ = captures
+                recovery_parent = os.path.dirname(os.path.abspath(recovery_dir))
+                parent_dir = self._directories.get(recovery_parent)
+                if parent_dir is not None:
+                    live = _stamp(recovery_dir)
+                    if not stat.S_ISDIR(live.mode):
+                        self.invalidate(touched)
+                        return
+                    existing = parent_dir.entries.get(recovery_dir)
+                    if existing is not None and (existing.device, existing.inode) != (live.device, live.inode):
+                        self.invalidate(touched)
+                        return
+                    if existing is not None or recovery_parent in touched:
+                        parent_dir.entries[recovery_dir] = live
             # Sample stamps before the final drain; later events remain queued
             # for refresh_if_stale and the pre-publication guard.
             if self._events:

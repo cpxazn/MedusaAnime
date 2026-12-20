@@ -390,7 +390,7 @@ class _RenameBatch(object):
             if self._version() != self.version:
                 self._discover()
 
-        with defer_rename_cleanup() as cleanup:
+        with defer_rename_cleanup(self.root) as cleanup:
             for key, group, before, objects in ready:
                 self.index.refresh_if_stale()
                 episode = objects[0]
