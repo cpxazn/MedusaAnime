@@ -1930,7 +1930,7 @@ class Episode(TV):
 
         return sanitize_filename(self._format_pattern(name_groups[-1], multi, anime_type, show_name=title))
 
-    def rename(self, *, guard=None, association_index=None, on_move=None):
+    def rename(self, *, guard=None, association_index=None, on_move=None, planned_siblings=None):
         """Rename an episode file and all related files to the location and filename as specified in naming settings."""
         if not self.is_location_valid():
             log.warning('{id} Skipping rename, location does not exist: {location}',
@@ -1938,7 +1938,9 @@ class Episode(TV):
             return
 
         # Concurrent previews can rebuild the cached sibling list during a move.
-        siblings = list(self.related_episodes)
+        # Queue ownership comes from the plan. Never derive it from another
+        # live read: a preview can restore the list just before the guard.
+        siblings = list(self.related_episodes if planned_siblings is None else planned_siblings)
         # proper_path reads and sorts related_episodes several times. A preview
         # can change and restore the live list between ownership checks.
         naming_episode = self

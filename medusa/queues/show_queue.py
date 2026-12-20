@@ -1032,7 +1032,7 @@ class QueueItemRename(ShowQueueItem):
             return True
 
         if current(owners[0]):
-            owners[0].rename(guard=current)
+            owners[0].rename(guard=current, planned_siblings=owners[1:])
 
 
 class QueueItemSubtitle(ShowQueueItem):

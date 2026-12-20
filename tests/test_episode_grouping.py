@@ -151,6 +151,49 @@ def test_preview_during_formatting_cannot_change_pair_name(organize_env, monkeyp
     assert (root / rows[0]['location']).read_bytes() == b'pair'
 
 
+def test_queue_snapshot_and_guard_use_same_owners(organize_env, monkeypatch):  # noqa: F811
+    from medusa.queues.show_queue import QueueItemRename
+    from medusa.server.api.v2.series_operation import SeriesOperationHandler
+    from medusa.tv.episode import Episode
+
+    show = organize_env['series']
+    root = organize_env['show_root']
+    shared = root / 'pair.mkv'
+    shared.write_bytes(b'pair')
+    shared.with_suffix('.srt').write_bytes(b'sub')
+    for n in (1, 2):
+        _insert_episode(show, 1, n, shared)
+    handler = object.__new__(SeriesOperationHandler)
+    monkeypatch.setattr(handler, 'request', SimpleNamespace(body='{"type":"TEST_RENAME"}'), raising=False)
+    monkeypatch.setattr(handler, '_ok', lambda data: data)
+    original = Episode.rename
+    events = []
+
+    def race(ep, *, guard, **kwargs):
+        sibling = show.get_episode(1, 2)
+        sibling._location = ''
+        SeriesOperationHandler.post(handler, 'tvdb101')
+        assert not ep.related_episodes
+        events.append('preview')
+
+        def restore(*args, **kw):
+            sibling._location = str(shared)
+            SeriesOperationHandler.post(handler, 'tvdb101')
+            assert ep.related_episodes == [sibling]
+            events.append('restored')
+            return guard(*args, **kw)
+
+        return original(ep, guard=restore, **kwargs)
+
+    monkeypatch.setattr(Episode, 'rename', race)
+    QueueItemRename(show).run()
+    rows = db.DBConnection().select('SELECT location FROM tv_episodes ORDER BY episode')
+    assert events == ['preview']  # reject the incomplete live group before the guard
+    assert rows[0]['location'] == rows[1]['location'] == str(shared)
+    path = shared
+    assert path.read_bytes() == b'pair' and path.with_suffix('.srt').read_bytes() == b'sub'
+
+
 def test_queue_retains_planned_owners_during_move(organize_env, monkeypatch):  # noqa: F811
     from medusa import helpers
     from medusa.queues.show_queue import QueueItemRename
