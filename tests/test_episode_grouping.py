@@ -1,0 +1,52 @@
+"""Series episode listing: group from the filtered database snapshot."""
+from types import SimpleNamespace
+
+from medusa import db
+from medusa.databases.main_db import MainSanityCheck
+
+from tests.apiv2.test_series_organize_season_folders import _insert_episode, organize_env  # noqa: F401
+
+
+def test_related_scope_and_order(organize_env):  # noqa: F811
+    show = organize_env['series']
+    for season, number, path in [(1, 5, 'a'), (1, 2, 'a'), (1, 3, 'a'), (2, 6, 'a'), (1, 4, ''), (1, 1, 'b')]:
+        _insert_episode(show, season, number, path)
+    db.DBConnection().action('INSERT INTO tv_episodes(indexer, showid, season, episode, location) VALUES (?,?,?,?,?)',
+                             [999, show.series_id, 1, 1, 'a'])
+    episodes = show.get_all_episodes()
+    assert [e.episode for e in episodes] == [1, 2, 3, 4, 5, 6]
+    assert [[r.episode for r in e.related_episodes] for e in episodes] == [[], [3, 5], [2, 5], [], [2, 3], []]
+    assert show.get_all_episodes(season=1, has_location=True) == [episodes[i] for i in (0, 1, 2, 4)]
+    episodes[1]._location = 'unsaved'
+    assert show.get_all_episodes()[1] is episodes[1]
+    assert episodes[1].location == 'unsaved' and not episodes[1].related_episodes
+    assert episodes[2].related_episodes == [episodes[4]]
+
+
+def test_warm_grouping_cost(organize_env):  # noqa: F811
+    show = organize_env['series']
+    con = db.DBConnection()
+    MainSanityCheck(con).fix_missing_table_indexes()
+    raw = con.connection
+    show.episodes[1] = {}
+    for size in (100, 500):
+        rows = []
+        for n in range(len(show.episodes[1]), size):
+            location = 'pair-{0}'.format(n // 2)
+            rows.append((show.indexer, show.series_id, 1, n, location))
+            show.episodes[1][n] = SimpleNamespace(season=1, episode=n, location=location)
+        with raw:
+            raw.executemany('INSERT INTO tv_episodes(indexer, showid, season, episode, location) VALUES (?,?,?,?,?)', rows)
+        queries, ticks = [], []
+        raw.set_trace_callback(queries.append)
+        raw.set_progress_handler(lambda: ticks.append(1), 100)
+        try:
+            episodes = show.get_all_episodes()
+        finally:
+            raw.set_trace_callback(None)
+            raw.set_progress_handler(None, 0)
+        print(size, len(queries), len(ticks) * 100)
+        assert len(episodes) == size
+        assert all(e.related_episodes == [episodes[e.episode ^ 1]] for e in episodes)
+        assert len(queries) == 1
+        assert len(ticks) * 100 < size * 60

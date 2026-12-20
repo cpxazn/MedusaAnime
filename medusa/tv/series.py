@@ -946,21 +946,7 @@ class Series(TV):
         :return:
         :rtype: list of Episode
         """
-        # subselection to detect multi-episodes early, share_location > 0
-        # If a multi-episode release has been downloaded. For example my.show.S01E1E2.1080p.WEBDL.mkv, you'll find the same location
-        # in the database for those episodes (S01E01 and S01E02). The query is to mark that the location for each episode is shared with another episode.
-        sql_selection = ('SELECT season, episode, (SELECT '
-                         '  COUNT (*) '
-                         'FROM '
-                         '  tv_episodes '
-                         'WHERE '
-                         '  indexer = tve.indexer AND showid = tve.showid '
-                         '  AND season = tve.season '
-                         "  AND location != '' "
-                         '  AND location = tve.location '
-                         '  AND episode != tve.episode) AS share_location '
-                         'FROM tv_episodes tve WHERE indexer = ? AND showid = ?'
-                         )
+        sql_selection = 'SELECT season, episode, location FROM tv_episodes WHERE indexer = ? AND showid = ?'
         sql_args = [self.indexer, self.series_id]
 
         if season is not None:
@@ -977,32 +963,25 @@ class Series(TV):
         main_db_con = db.DBConnection()
         results = main_db_con.select(sql_selection, sql_args)
 
+        # Group once in query order. Restrict siblings to this indexer and season;
+        # a second lookup by showid alone can pick up a different provider's rows.
+        groups = {}
+        for row in results:
+            if row['location'] and row['season'] is not None and row['episode'] is not None:
+                groups.setdefault((row['season'], row['location']), OrderedDict())[row['episode']] = None
+
         ep_list = []
-        for cur_result in results:
-            cur_ep = self.get_episode(cur_result['season'], cur_result['episode'])
+        for row in results:
+            cur_ep = self.get_episode(row['season'], row['episode'])
             if not cur_ep:
                 continue
 
             cur_ep.related_episodes = []
-            if cur_ep.location:
-                # if there is a location, check if it's a multi-episode (share_location > 0)
-                # and put them in related_episodes
-                if cur_result['share_location'] > 0:
-                    related_eps_result = main_db_con.select(
-                        'SELECT '
-                        '  season, episode '
-                        'FROM '
-                        '  tv_episodes '
-                        'WHERE '
-                        '  showid = ? '
-                        '  AND season = ? '
-                        '  AND location = ? '
-                        '  AND episode != ? '
-                        'ORDER BY episode ASC',
-                        [self.series_id, cur_ep.season, cur_ep.location, cur_ep.episode])
-                    for cur_related_ep in related_eps_result:
-                        related_ep = self.get_episode(cur_related_ep['season'], cur_related_ep['episode'])
-                        if related_ep and related_ep not in cur_ep.related_episodes:
+            if cur_ep.location and cur_ep.location == row['location']:
+                for number in groups.get((row['season'], row['location']), ()):
+                    if number != cur_ep.episode:
+                        related_ep = self.get_episode(row['season'], number)
+                        if related_ep and related_ep.location == row['location']:
                             cur_ep.related_episodes.append(related_ep)
             ep_list.append(cur_ep)
 
