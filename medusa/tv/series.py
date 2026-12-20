@@ -936,31 +936,21 @@ class Series(TV):
 
         return {int(x['season']): int(x['number_of_episodes']) for x in results}
 
-    def get_all_episodes(self, season=None, has_location=False):
+    def get_all_episodes(self, season=None, has_location=False, for_rename=False, rename_plan=False):
         """Retrieve all episodes for this show given the specified filter.
 
         :param season:
         :type season: int or list of int
         :param has_location:
         :type has_location: bool
-        :return:
-        :rtype: list of Episode
+        :param for_rename: Skip entire files with inconsistent cached ownership.
+        :param rename_plan: Return (persisted path, owners tuple) pairs for queued rename.
+        :return: The rename plan or a list of episodes in query order.
         """
-        # subselection to detect multi-episodes early, share_location > 0
-        # If a multi-episode release has been downloaded. For example my.show.S01E1E2.1080p.WEBDL.mkv, you'll find the same location
-        # in the database for those episodes (S01E01 and S01E02). The query is to mark that the location for each episode is shared with another episode.
-        sql_selection = ('SELECT season, episode, (SELECT '
-                         '  COUNT (*) '
-                         'FROM '
-                         '  tv_episodes '
-                         'WHERE '
-                         '  indexer = tve.indexer AND showid = tve.showid '
-                         '  AND season = tve.season '
-                         "  AND location != '' "
-                         '  AND location = tve.location '
-                         '  AND episode != tve.episode) AS share_location '
-                         'FROM tv_episodes tve WHERE indexer = ? AND showid = ?'
-                         )
+        if rename_plan:
+            for_rename = True
+            has_location = True
+        sql_selection = 'SELECT season, episode, location FROM tv_episodes WHERE indexer = ? AND showid = ?'
         sql_args = [self.indexer, self.series_id]
 
         if season is not None:
@@ -977,36 +967,48 @@ class Series(TV):
         main_db_con = db.DBConnection()
         results = main_db_con.select(sql_selection, sql_args)
 
+        # Group once in query order. Restrict siblings to this indexer and season;
+        # a second lookup by showid alone can pick up a different provider's rows.
+        groups = {}
+        for row in results:
+            if row['location'] and row['season'] is not None and row['episode'] is not None:
+                groups.setdefault((row['season'], row['location']), OrderedDict())[row['episode']] = None
+
+        conflicts = set()
         ep_list = []
-        for cur_result in results:
-            cur_ep = self.get_episode(cur_result['season'], cur_result['episode'])
+        for row in results:
+            cur_ep = self.get_episode(row['season'], row['episode'])
+            if for_rename and (not cur_ep or cur_ep.location != row['location']):
+                conflicts.add(row['location'])
+                if cur_ep:
+                    conflicts.add(cur_ep.location)
+                continue
             if not cur_ep:
                 continue
 
-            cur_ep.related_episodes = []
-            if cur_ep.location:
-                # if there is a location, check if it's a multi-episode (share_location > 0)
-                # and put them in related_episodes
-                if cur_result['share_location'] > 0:
-                    related_eps_result = main_db_con.select(
-                        'SELECT '
-                        '  season, episode '
-                        'FROM '
-                        '  tv_episodes '
-                        'WHERE '
-                        '  showid = ? '
-                        '  AND season = ? '
-                        '  AND location = ? '
-                        '  AND episode != ? '
-                        'ORDER BY episode ASC',
-                        [self.series_id, cur_ep.season, cur_ep.location, cur_ep.episode])
-                    for cur_related_ep in related_eps_result:
-                        related_ep = self.get_episode(cur_related_ep['season'], cur_related_ep['episode'])
-                        if related_ep and related_ep not in cur_ep.related_episodes:
-                            cur_ep.related_episodes.append(related_ep)
-            ep_list.append(cur_ep)
+            siblings = []
+            if cur_ep.location and cur_ep.location == row['location']:
+                for number in groups.get((row['season'], row['location']), ()):
+                    if number != cur_ep.episode:
+                        related_ep = self.get_episode(row['season'], number)
+                        if related_ep and related_ep.location == row['location']:
+                            siblings.append(related_ep)
+            cur_ep.related_episodes = siblings
+            ep_list.append((row['location'], cur_ep) if for_rename else cur_ep)
 
-        return ep_list
+        if not for_rename:
+            return ep_list
+        if conflicts:
+            log.warning('Skipping rename for inconsistent episode locations in {show}', {'show': self.name})
+        # The same SELECT determines both membership and source. A mutable
+        # cached location can veto a group but must never redefine it.
+        if rename_plan:
+            owners = OrderedDict()
+            for location, episode in ep_list:
+                if location and location not in conflicts:
+                    owners.setdefault(location, []).append(episode)
+            return tuple((path, tuple(members)) for path, members in owners.items())
+        return [ep for location, ep in ep_list if location not in conflicts]
 
     def get_episode(self, season=None, episode=None, filepath=None, no_create=False, absolute_number=None,
                     air_date=None, should_cache=True):

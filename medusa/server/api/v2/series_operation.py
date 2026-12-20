@@ -390,7 +390,7 @@ class SeriesOperationHandler(BaseRequestHandler):
 
             filter_season = data.get('season')
 
-            ep_obj_list = series.get_all_episodes(has_location=True, season=filter_season)
+            ep_obj_list = series.get_all_episodes(has_location=True, season=filter_season, for_rename=True)
             ep_obj_list = [x for x in ep_obj_list if x.location]
             ep_obj_rename_list = []
             for ep_obj in ep_obj_list:

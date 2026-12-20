@@ -11,6 +11,7 @@ import time
 import traceback
 import warnings
 from builtins import str
+from copy import copy
 from datetime import date, datetime
 
 import knowit
@@ -1929,14 +1930,24 @@ class Episode(TV):
 
         return sanitize_filename(self._format_pattern(name_groups[-1], multi, anime_type, show_name=title))
 
-    def rename(self, *, guard=None, association_index=None, on_move=None):
+    def rename(self, *, guard=None, association_index=None, on_move=None, planned_siblings=None):
         """Rename an episode file and all related files to the location and filename as specified in naming settings."""
         if not self.is_location_valid():
             log.warning('{id} Skipping rename, location does not exist: {location}',
                         {'id': self.indexerid, 'location': self.location})
             return
 
-        absolute_proper_path = os.path.normpath(os.path.join(self.series.location, self.proper_path()))
+        # Concurrent previews can rebuild the cached sibling list during a move.
+        # Queue ownership comes from the plan. Never derive it from another
+        # live read: a preview can restore the list just before the guard.
+        siblings = list(self.related_episodes if planned_siblings is None else planned_siblings)
+        # proper_path reads and sorts related_episodes several times. A preview
+        # can change and restore the live list between ownership checks.
+        naming_episode = self
+        if guard is not None:
+            naming_episode = copy(self)
+            naming_episode.related_episodes = list(siblings)
+        absolute_proper_path = os.path.normpath(os.path.join(self.series.location, naming_episode.proper_path()))
         absolute_current_path_no_ext, file_ext = os.path.splitext(self.location)
         new_location = absolute_proper_path + file_ext
         absolute_current_path_no_ext_length = len(absolute_current_path_no_ext)
@@ -1976,7 +1987,10 @@ class Episode(TV):
             }
         )
 
-        # API batches must confirm ownership after discovery.
+        if guard is not None and sorted(id(ep) for ep in siblings) != sorted(id(ep) for ep in self.related_episodes):
+            log.warning('Skipping rename: ownership or paths changed for {location}', {'location': self.location})
+            return
+        # Guarded batches must confirm ownership after discovery.
         if guard is not None and not guard(self, new_location, related_files):
             log.warning('Skipping rename: ownership or paths changed for {location}', {'location': self.location})
             return
@@ -2013,17 +2027,17 @@ class Episode(TV):
         with self.lock:
             if result:
                 self.location = new_location
-                for rel_ep in self.related_episodes:
+                for rel_ep in siblings:
                     rel_ep.location = new_location
 
         # in case something changed with the metadata just do a quick check
-        for cur_ep in [self] + self.related_episodes:
+        for cur_ep in [self] + siblings:
             cur_ep.check_for_meta_files()
 
         # save any changes to the database
         sql_l = []
         with self.lock:
-            for rel_ep in [self] + self.related_episodes:
+            for rel_ep in [self] + siblings:
                 sql_l.append(rel_ep.get_sql())
 
         if sql_l:
