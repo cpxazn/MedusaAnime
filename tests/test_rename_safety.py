@@ -4,6 +4,7 @@ import errno
 import logging
 import os
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
@@ -23,6 +24,23 @@ from tests.test_perf_rename_discovery import _db_rows, library, rename  # noqa: 
 def _unbuffered_bytes(path):
     with open(path, 'rb', buffering=0) as handle:
         return handle.read()
+
+
+def _supports_dir_noreplace(parent):
+    probe = parent / '.noreplace-probe-src'
+    dst = parent / '.noreplace-probe-dst'
+    probe.mkdir()
+    try:
+        pfd = os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            return rename_transaction._renameat2_noreplace(pfd, probe.name, pfd, dst.name) == 0
+        finally:
+            os.close(pfd)
+    finally:
+        if dst.exists():
+            dst.rmdir()
+        if probe.exists():
+            probe.rmdir()
 
 
 @pytest.mark.parametrize('outcome', ['success', 'abort_second', 'ignore_second', 'sidecar_race'])
@@ -117,7 +135,10 @@ def test_multirow_rollback_and_success(library, organize_env, monkeypatch, outco
             assert _unbuffered_bytes(target_srt) == b'competitor'
         else:
             assert not target_srt.exists()
-            assert not season_dir.exists()
+            if _supports_dir_noreplace(root):
+                assert not season_dir.exists()
+            else:
+                assert season_dir.is_dir() and not list(season_dir.iterdir())
         assert [r['location'] for r in rows] == [str(source), str(source)]
         assert ep1.location == str(source) and ep2.location == str(source)
         assert not ep1.dirty and not ep2.dirty
@@ -151,7 +172,11 @@ def test_exdev_and_no_link_fallback(library, organize_env, monkeypatch, fallback
     if fail_db:
         assert _unbuffered_bytes(source) == b'source.mkv'
         assert _unbuffered_bytes(sidecar) == b'sub'
-        assert not target.exists() and not target.parent.exists()
+        assert not target.exists()
+        if _supports_dir_noreplace(organize_env['show_root']):
+            assert not target.parent.exists()
+        else:
+            assert target.parent.is_dir() and not list(target.parent.iterdir())
         assert _db_rows()[0]['location'] == str(source)
     else:
         assert not source.exists() and not sidecar.exists()
@@ -823,9 +848,14 @@ def test_cleanup_swap_before_removal(library, monkeypatch, rollback):  # noqa: F
     try:
         rename('s1e1')
         media = root / ('source.mkv' if rollback else 'target.mkv')
-        assert media.read_bytes() == b'source.mkv' and (root / 'saved').is_dir()
+        assert media.read_bytes() == b'source.mkv'
         assert _db_rows()[0]['location'] == str(media)
-        assert replacements and os.fstat(replacements[0]).st_nlink > 0
+        if rollback and not _supports_dir_noreplace(root):
+            assert not replacements
+            assert victim.is_dir() and not list(victim.iterdir())
+        else:
+            assert (root / 'saved').is_dir()
+            assert replacements and os.fstat(replacements[0]).st_nlink > 0
     finally:
         for fd in replacements:
             os.close(fd)
@@ -1149,3 +1179,70 @@ def test_recovery_dir_rejects_unsafe_existing(library, organize_env, monkeypatch
     assert not target.exists()
     assert _db_rows()[0]['location'] == str(source)
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize('mode', ['fallback_swap', 'post_create_swap', 'preexisting_race'])
+def test_rollback_preserves_foreign_dir_swapped_after_mkdir(library, organize_env, monkeypatch, mode):  # noqa: F811
+    root = organize_env['show_root']
+    root.chmod(0o755)
+    source = library(1, 'source.mkv')
+    season_dir = root / 'Season 01'
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: os.path.join('Season 01', 'target'))
+    db.DBConnection().action('CREATE TEMP TRIGGER reject BEFORE UPDATE ON tv_episodes BEGIN SELECT RAISE(IGNORE); END')
+
+    hits = []
+    foreign_fds = []
+    displaced = root / 'displaced'
+
+    def replace_with_foreign():
+        if season_dir.exists():
+            os.rename(season_dir, displaced)
+        season_dir.mkdir(mode=0o750)
+        season_dir.chmod(0o750)
+        foreign_fds.append(os.open(season_dir, os.O_DIRECTORY))
+        hits.append(True)
+
+    if mode == 'fallback_swap':
+        monkeypatch.setattr(rename_transaction, '_renameat2_noreplace', lambda *a, **kw: errno.EINVAL)
+        orig_mkdir = os.mkdir
+
+        def swap_after_mkdir(path, *args, **kwargs):
+            result = orig_mkdir(path, *args, **kwargs)
+            if os.fspath(path) == 'Season 01' and not hits:
+                replace_with_foreign()
+            return result
+
+        monkeypatch.setattr(os, 'mkdir', swap_after_mkdir)
+    elif mode == 'post_create_swap':
+        orig_mass_action = db.DBConnection.mass_action
+
+        def swap_before_rollback(self, *args, **kwargs):
+            if kwargs.get('transaction_check') and not hits:
+                replace_with_foreign()
+            return orig_mass_action(self, *args, **kwargs)
+
+        monkeypatch.setattr(db.DBConnection, 'mass_action', swap_before_rollback)
+    else:
+        orig_noreplace = rename_transaction._renameat2_noreplace
+
+        def race_existing(src_fd, src_path, dst_fd, dst_path):
+            if os.fsdecode(dst_path) == 'Season 01' and not hits:
+                replace_with_foreign()
+                return errno.EEXIST
+            return orig_noreplace(src_fd, src_path, dst_fd, dst_path)
+
+        monkeypatch.setattr(rename_transaction, '_renameat2_noreplace', race_existing)
+
+    try:
+        rename('s1e1')
+        assert hits == [True]
+        assert _unbuffered_bytes(source) == b'source.mkv'
+        assert _db_rows()[0]['location'] == str(source)
+        assert foreign_fds and os.fstat(foreign_fds[0]).st_nlink > 0
+        assert os.path.samestat(os.fstat(foreign_fds[0]), os.lstat(season_dir))
+        assert stat.S_IMODE(os.fstat(foreign_fds[0]).st_mode) == 0o750
+        if mode != 'preexisting_race':
+            assert displaced.is_dir()
+    finally:
+        for fd in foreign_fds:
+            os.close(fd)
