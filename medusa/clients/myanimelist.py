@@ -10,7 +10,7 @@ from datetime import date
 from threading import Lock
 from time import monotonic
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote_plus, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -40,6 +40,7 @@ class MyAnimeListClient(AnimeSource):
     SEASONAL_CACHE_SIZE = 8
     _seasonal_cache = OrderedDict()
     _seasonal_lock = Lock()
+    _token_lock = Lock()
     API_SEARCH_FIELDS = (
         'id,title,main_picture,alternative_titles,start_date,synopsis,mean,num_list_users,media_type,status,genres,'
         'num_episodes,start_season,average_episode_duration,studios'
@@ -87,16 +88,17 @@ class MyAnimeListClient(AnimeSource):
     def apply_token_data(cls, token_data: Dict[str, Any]) -> bool:
         """Persist access and refresh tokens in runtime config."""
         access_token = token_data.get('access_token')
-        refresh_token = token_data.get('refresh_token') or app.MAL_REFRESH_TOKEN
         if not access_token:
             return False
 
-        app.MAL_ACCESS_TOKEN = access_token
-        app.MAL_REFRESH_TOKEN = refresh_token
-        app.USE_MAL_API = True
+        with cls._token_lock:
+            refresh_token = token_data.get('refresh_token') or app.MAL_REFRESH_TOKEN
+            app.MAL_ACCESS_TOKEN = access_token
+            app.MAL_REFRESH_TOKEN = refresh_token
+            app.USE_MAL_API = True
 
-        if app.instance:
-            app.instance.save_config()
+            if app.instance:
+                app.instance.save_config()
 
         return True
 
@@ -130,10 +132,11 @@ class MyAnimeListClient(AnimeSource):
             return None
 
         list_page = 'offset' in (params or {})
+        used_token = app.MAL_ACCESS_TOKEN
         try:
             response = self.session.get(url, params=params, headers=self._api_headers(), timeout=30,
                                         allow_redirects=not list_page)
-            if response.status_code == 401 and retry and self._refresh_access_token():
+            if response.status_code == 401 and retry and self._refresh_access_token(failed_token=used_token):
                 return self._api_get(url, params=params, retry=False)
 
             response.raise_for_status()
@@ -155,26 +158,36 @@ class MyAnimeListClient(AnimeSource):
             raise RuntimeError('Incomplete MyAnimeList response')
         return payload
 
-    def _refresh_access_token(self) -> bool:
+    def _refresh_access_token(self, failed_token: Optional[str] = None) -> bool:
         """Refresh the MAL access token when a refresh token is configured."""
-        if not (app.MAL_CLIENT_ID and app.MAL_REFRESH_TOKEN):
-            return False
+        with self._token_lock:
+            if failed_token and app.MAL_ACCESS_TOKEN and app.MAL_ACCESS_TOKEN != failed_token:
+                self.use_official_api = True
+                return True
+            if not (app.MAL_CLIENT_ID and app.MAL_REFRESH_TOKEN):
+                return False
 
-        payload = {
-            'grant_type': 'refresh_token',
-            'refresh_token': app.MAL_REFRESH_TOKEN,
-            'client_id': app.MAL_CLIENT_ID,
-        }
-        if app.MAL_CLIENT_SECRET:
-            payload['client_secret'] = app.MAL_CLIENT_SECRET
+            payload = {
+                'grant_type': 'refresh_token',
+                'refresh_token': app.MAL_REFRESH_TOKEN,
+                'client_id': app.MAL_CLIENT_ID,
+            }
+            if app.MAL_CLIENT_SECRET:
+                payload['client_secret'] = app.MAL_CLIENT_SECRET
 
-        token_data = self._token_payload(payload)
-        if token_data is None:
-            log.warning('MyAnimeList token refresh failed')
-            return False
+            token_data = self._token_payload(payload)
+            if token_data is None:
+                log.warning('MyAnimeList token refresh failed')
+                return False
 
-        if not self.apply_token_data(token_data):
-            return False
+            access_token = token_data.get('access_token')
+            if not access_token:
+                return False
+            app.MAL_ACCESS_TOKEN = access_token
+            app.MAL_REFRESH_TOKEN = token_data.get('refresh_token') or app.MAL_REFRESH_TOKEN
+            app.USE_MAL_API = True
+            if app.instance:
+                app.instance.save_config()
 
         self.use_official_api = True
         return True
@@ -217,7 +230,7 @@ class MyAnimeListClient(AnimeSource):
         results = []
 
         # Build search URL - MAL uses /anime.php?q=query
-        search_url = self.SEARCH_URL.format(query=query)
+        search_url = self.SEARCH_URL.format(query=quote_plus(query))
         soup = self._get(search_url)
 
         if not soup:
@@ -474,7 +487,7 @@ class MyAnimeListClient(AnimeSource):
         if len(results) < limit:
             # If we need more, try next season
             next_season = self._next_season(season)
-            next_year = year if season != 'WINTER' else year + 1
+            next_year = year + 1 if season == 'FALL' else year
             next_results = self.get_seasonal(next_year, next_season)
             results.extend(next_results[:limit - len(results)])
 
@@ -1325,11 +1338,11 @@ class MyAnimeListClient(AnimeSource):
         Returns:
             Season string (SPRING, SUMMER, FALL, WINTER)
         """
-        if month in (12, 1, 2):
+        if month in (1, 2, 3):
             return 'WINTER'
-        elif month in (3, 4, 5):
+        elif month in (4, 5, 6):
             return 'SPRING'
-        elif month in (6, 7, 8):
+        elif month in (7, 8, 9):
             return 'SUMMER'
         else:
             return 'FALL'

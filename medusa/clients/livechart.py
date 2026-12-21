@@ -6,6 +6,7 @@ import logging
 import re
 from datetime import datetime
 from typing import List, Optional
+from urllib.parse import quote_plus
 
 from bs4 import BeautifulSoup
 
@@ -94,7 +95,7 @@ class LiveChartClient(AnimeSource):
             return any(h and needle in h for h in haystacks)
 
         # Build search URL - livechart.me uses /search?q=query
-        search_url = self.SEARCH_URL.format(query=query)
+        search_url = self.SEARCH_URL.format(query=quote_plus(query))
         soup = self._get(search_url)
 
         if not soup:
@@ -680,11 +681,11 @@ class LiveChartClient(AnimeSource):
         Returns:
             Season string (SPRING, SUMMER, FALL, WINTER)
         """
-        if month in (12, 1, 2):
+        if month in (1, 2, 3):
             return 'WINTER'
-        elif month in (3, 4, 5):
+        elif month in (4, 5, 6):
             return 'SPRING'
-        elif month in (6, 7, 8):
+        elif month in (7, 8, 9):
             return 'SUMMER'
         else:
             return 'FALL'

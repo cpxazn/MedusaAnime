@@ -417,7 +417,7 @@ class ProcessResult(object):
 
     IGNORED_FOLDERS = ('@eaDir', '#recycle', '.@__thumb',)
 
-    def __init__(self, path, process_method=None, failed=False, episodes=[],
+    def __init__(self, path, process_method=None, failed=False, episodes=None,
                  process_single_resource=False, client_type=None):
         """
         Initialize ProcessResult object.
@@ -456,7 +456,7 @@ class ProcessResult(object):
         # When multiple media folders/files processed. Flag postpone_any of any them was postponed.
         self.postpone_any = False
         self._invalid_names = set()
-        self.episodes = episodes
+        self.episodes = [] if episodes is None else episodes
         self.process_single_resource = process_single_resource
 
     def _is_tv_download_dir(self, path):

@@ -13,7 +13,11 @@ from six.moves.urllib.parse import parse_qsl, quote_plus
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
 
-SENSITIVE_POST_FIELDS = {'password', 'pass', 'passwd', 'pwd', 'username'}
+SENSITIVE_POST_FIELDS = {
+    'password', 'pass', 'passwd', 'pwd', 'username',
+    'client_secret', 'code', 'code_verifier', 'refresh_token',
+    'access_token', 'token', 'api_key', 'apikey', 'secret',
+}
 
 
 def _redact_post_body(body, content_type=None):

@@ -48,7 +48,7 @@ async def test_search_success(http_client, create_url, monkeypatch):
     mock_client.search.return_value = [anime]
 
     with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
-        with patch('medusa.server.api.v2.anime.match_anime_to_show', return_value=None):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', return_value=None):
             url = create_url('/anime/search', q='naruto', source='livechart')
             response = await http_client.fetch(url, raise_error=False)
 
@@ -67,7 +67,7 @@ async def test_search_passes_include_details_and_limit(http_client, create_url):
     mock_client.search.return_value = [anime]
 
     with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
-        with patch('medusa.server.api.v2.anime.match_anime_to_show', return_value=None):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', return_value=None):
             url = create_url('/anime/search', q='naruto', source='livechart', includeDetails='true', limit=5)
             response = await http_client.fetch(url, raise_error=False)
 
@@ -82,7 +82,7 @@ async def test_search_fields_projection(http_client, create_url):
     mock_client.search.return_value = [anime]
 
     with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
-        with patch('medusa.server.api.v2.anime.match_anime_to_show', return_value=None):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', return_value=None):
             url = create_url('/anime/search', q='naruto', source='livechart', fields='animeId,titleEnglish,matched')
             response = await http_client.fetch(url, raise_error=False)
 
@@ -102,7 +102,7 @@ async def test_search_with_existing_match(http_client, create_url):
     mock_client.search.return_value = [anime]
 
     with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
-        with patch('medusa.server.api.v2.anime.match_anime_to_show', return_value=mock_show):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', return_value=mock_show):
             url = create_url('/anime/search', q='naruto', source='livechart')
             response = await http_client.fetch(url, raise_error=False)
 
