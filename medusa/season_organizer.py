@@ -186,6 +186,7 @@ def _scan_unmapped_leftovers(show_dir, episode_locations):
 
     leftovers = []
     for dirpath, dirnames, filenames in os.walk(show_abs, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d != '.medusa-recovery']
         for dname in dirnames:
             dpath = os.path.join(dirpath, dname)
             if os.path.islink(dpath):

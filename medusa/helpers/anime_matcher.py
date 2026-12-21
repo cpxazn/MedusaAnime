@@ -120,9 +120,8 @@ class AnimeMatcher:
         return matches[0] if len(matches) == 1 else None
 
     @staticmethod
-    def _suggestion_score(first, second):
-        """Score exact titles, whole-token prefixes and close token-aware spellings."""
-        left, right = title_tokens(first), title_tokens(second)
+    def _score_tokens(left, right):
+        """Score pre-tokenized exact titles, whole-token prefixes and close spellings."""
         if not left or not right:
             return 0.0
         if left == right:
@@ -137,11 +136,22 @@ class AnimeMatcher:
                 return ratio
         return 0.0
 
+    @classmethod
+    def _suggestion_score(cls, first, second):
+        """Score exact titles, whole-token prefixes and close token-aware spellings."""
+        return cls._score_tokens(title_tokens(first), title_tokens(second))
+
     def find_similar_shows(self, anime: AnimeSeries, limit: int = 10) -> List[Tuple[Series, float]]:
         """Rank suggestions only; the score never establishes library identity."""
+        candidate_tokens = list({tokens for title in anime_titles(anime) if (tokens := title_tokens(title))})
+        if not candidate_tokens:
+            return []
         matches = []
         for show in Series.find_series(predicate=lambda s: s.is_anime):
-            score = max(self._suggestion_score(title, show.title) for title in anime_titles(anime))
+            show_tokens = title_tokens(show.title)
+            if not show_tokens:
+                continue
+            score = max(self._score_tokens(tokens, show_tokens) for tokens in candidate_tokens)
             if score:
                 matches.append((show, score))
         return sorted(matches, key=lambda match: -match[1])[:limit]

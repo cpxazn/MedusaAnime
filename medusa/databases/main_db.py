@@ -137,6 +137,8 @@ class MainSanityCheck(db.DBSanityCheck):
         self.connection.action('CREATE INDEX IF NOT EXISTS idx_episode_series ON tv_episodes(indexer, showid)')
         self.connection.action('CREATE INDEX IF NOT EXISTS idx_episode_lookup '
                                'ON tv_episodes(indexer, showid, season, episode)')
+        self.connection.action('CREATE INDEX IF NOT EXISTS idx_episode_abs '
+                               'ON tv_episodes(indexer, showid, absolute_number)')
         # Preserve duplicate refresh records and their rowid order within each show.
         self.connection.action('CREATE INDEX IF NOT EXISTS idx_xem_refresh_lookup '
                                'ON xem_refresh(indexer, indexer_id)')

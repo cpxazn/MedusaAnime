@@ -40,6 +40,21 @@ COMPLETED_EMPTY_TTL = 60
 #: Per show/episode recent manual-search state (admission/completed-empty tracking).
 _search_state = {}
 _search_state_lock = threading.RLock()
+_MAX_SEARCH_STATE_ENTRIES = 512
+
+
+def _prune_search_state(now=None):
+    """Evict expired completed entries when _search_state grows beyond the bound."""
+    if len(_search_state) <= _MAX_SEARCH_STATE_ENTRIES:
+        return
+    if now is None:
+        now = time.time()
+    expired = [
+        key for key, record in _search_state.items()
+        if record.get('completed_at') is not None and (now - record['completed_at']) > COMPLETED_EMPTY_TTL
+    ]
+    for key in expired:
+        _search_state.pop(key, None)
 
 
 def _is_manual_search_item(item):
@@ -232,6 +247,7 @@ def record_completed_empty(series_obj, season, episode, completed_at=None):
             record['completed_at'] = completed_at
         elif record.get('completed_at') is None:
             record['completed_at'] = time.time()
+        _prune_search_state()
         return record
 
 
@@ -275,6 +291,7 @@ def start_manual_search(series_obj, ep_obj, manual_search_type='episode'):
             'empty': False,
             'admitted_at': time.time(),
         })
+        _prune_search_state()
         return ep_queue_item
 
 
@@ -299,7 +316,7 @@ def get_episode(series_id, season=None, episode=None, absolute=None, indexer=Non
 
     if absolute:
         ep_obj = series_obj.get_episode(absolute_number=absolute)
-    elif season and episode:
+    elif season is not None and episode is not None:
         ep_obj = series_obj.get_episode(season, episode)
     else:
         return 'Invalid parameters'

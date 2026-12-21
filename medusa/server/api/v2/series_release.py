@@ -242,6 +242,31 @@ class SeriesReleaseHandler(BaseRequestHandler):
 
     # --- Search ---
 
+    def _parse_episode_request(self):
+        """Parse and validate optional {"season", "episode"} JSON request body."""
+        data = {}
+        if self.request.body:
+            try:
+                data = json_decode(self.request.body)
+            except (ValueError, TypeError):
+                return None, None, self._bad_request('Invalid JSON body')
+            if not isinstance(data, dict):
+                return None, None, self._bad_request('Expected a JSON object')
+
+        values = []
+        for field in ('season', 'episode'):
+            raw = data.get(field, 1)
+            if isinstance(raw, bool):
+                return None, None, self._bad_request('Invalid {0}'.format(field))
+            try:
+                parsed = int(raw)
+            except (TypeError, ValueError):
+                return None, None, self._bad_request('Invalid {0}'.format(field))
+            if parsed < 0:
+                return None, None, self._bad_request('Invalid {0}'.format(field))
+            values.append(parsed)
+        return values[0], values[1], None
+
     def _search(self, series_slug):
         """Return cached release results or explicitly admit a search when cold.
 
@@ -256,15 +281,9 @@ class SeriesReleaseHandler(BaseRequestHandler):
         if not series:
             return self._not_found('Series not found')
 
-        data = {}
-        if self.request.body:
-            try:
-                data = json_decode(self.request.body)
-            except (ValueError, AttributeError):
-                pass
-
-        season = int(data.get('season', 1))
-        episode = int(data.get('episode', 1))
+        season, episode, error_response = self._parse_episode_request()
+        if error_response is not None:
+            return error_response
 
         ep_obj = series.get_episode(season, episode)
         if isinstance(ep_obj, str) or not ep_obj:
@@ -398,15 +417,9 @@ class SeriesReleaseHandler(BaseRequestHandler):
         if not series.is_anime:
             return self._bad_request('Show must be anime')
 
-        data = {}
-        if self.request.body:
-            try:
-                data = json_decode(self.request.body)
-            except (ValueError, AttributeError):
-                pass
-
-        season = int(data.get('season', 1))
-        episode = int(data.get('episode', 1))
+        season, episode, error_response = self._parse_episode_request()
+        if error_response is not None:
+            return error_response
 
         ep_obj = series.get_episode(season, episode)
         if isinstance(ep_obj, str) or not ep_obj:

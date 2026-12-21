@@ -1367,13 +1367,15 @@ class Episode(TV):
         payload = self.to_json()
         if existing and self.series.episodes.get(self.season, {}).get(self.episode) is not self:
             # A detached title edit must not advertise the obsolete path in the UI.
-            row = connection.selectOne('SELECT location, file_size, watched, quality FROM tv_episodes WHERE episode_id = ?',
-                                       [self._write_id])
+            row = connection.selectOne(
+                'SELECT location, file_size, watched, quality, status FROM tv_episodes WHERE episode_id = ?',
+                [self._write_id]
+            )
             if not row:
                 return
             location = row['location'] or ''
             payload['file'].update(location=location, name=os.path.basename(location), size=row['file_size'])
-            payload.update(watched=bool(row['watched']), quality=row['quality'])
+            payload.update(watched=bool(row['watched']), quality=row['quality'], status=statusStrings[row['status']])
         ws.Message('episodeUpdated', payload).push()
 
     def full_path(self):
@@ -1987,7 +1989,7 @@ class Episode(TV):
 
         # in case something changed with the metadata just do a quick check
         for cur_ep in [self] + siblings:
-            cur_ep.check_for_meta_files()
+            cur_ep.check_for_meta_files(save=False)
 
         # save any changes to the database
         sql_l = []

@@ -118,8 +118,10 @@ class AnimeHandler(BaseRequestHandler):
                 log.warning('Search failed: {error}', error=error)
                 return self._internal_server_error(str(error))
 
+            matcher = AnimeMatcher()
+
             def serialize(anime):
-                show = match_anime_to_show(anime)
+                show = matcher.match_anime_to_show(anime)
                 anime_data = self._anime_to_json(anime)
                 anime_data['matched'] = show is not None
                 if show:
@@ -135,8 +137,15 @@ class AnimeHandler(BaseRequestHandler):
                     'year': lambda anime: anime.year or 0,
                     'animeId': lambda anime: anime.anime_id,
                 })
-            return self._paginate([serialize(anime) for anime in results],
-                                  sort='-year' if not fields or 'year' in fields else None)
+            return self._paginate(
+                results,
+                sort='-year' if not fields or 'year' in fields else None,
+                serialize=serialize,
+                sort_keys={
+                    'year': lambda anime: anime.year or 0,
+                    'animeId': lambda anime: anime.anime_id,
+                },
+            )
 
         elif identifier == 'seasonal':
             # Get seasonal anime
@@ -176,15 +185,15 @@ class AnimeHandler(BaseRequestHandler):
                 return self._internal_server_error(str(error))
 
             if not filtered_response:
-                return self._paginate([self._anime_to_json(anime) for anime in results])
+                return self._paginate(results, serialize=self._anime_to_json)
 
             candidates = self._filter_seasonal(
                 results, anime_types=anime_types, min_num_list_users=min_num_list_users,
                 include_genres=include_genres, exclude_genres=exclude_genres,
                 first_season_only=first_season_only,
             )
-            matcher = AnimeMatcher()
             include_match = not fields or 'matched' in fields or 'match' in fields
+            matcher = AnimeMatcher() if (matched is not None or include_match) else None
             if matched is None:
                 rows = [(anime, None) for anime in candidates]
             else:
@@ -211,7 +220,7 @@ class AnimeHandler(BaseRequestHandler):
         elif identifier == 'upcoming':
             # Get upcoming anime
             source = self.get_argument('source', default='myanimelist')
-            limit = self._parse(self.get_argument('limit', default=20))
+            limit = self._get_limit(default=20)
 
             client = self._get_client(source)
             if not client:

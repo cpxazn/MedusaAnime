@@ -137,7 +137,7 @@ class AliasHandler(BaseRequestHandler):
                 season = None
             exception_type = self.get_query_argument('type', None)
             episode_search_template = self.get_query_argument('episodetemplate', None)
-            season_search_template = self.get_query_argument('episodetemplate', None)
+            season_search_template = self.get_query_argument('seasontemplate', None)
 
             if exception_type and exception_type not in ('local', ):
                 return self._bad_request('Invalid type')
@@ -202,10 +202,14 @@ class AliasHandler(BaseRequestHandler):
         if not identifier:
             return self._not_found('Invalid alias id')
 
-        data = json_decode(self.request.body)
+        try:
+            data = json_decode(self.request.body)
+        except ValueError:
+            return self._bad_request('Invalid JSON body')
 
-        if not data or not all([data.get('id'), data.get('series'), data.get('name'),
-                                data.get('type')]) or data['id'] != identifier:
+        if (not isinstance(data, dict) or not all([data.get('id'), data.get('series'),
+                                                   data.get('name'), data.get('type')])
+                or data['id'] != identifier or data['type'] != 'local'):
             return self._bad_request('Invalid request body')
 
         series_identifier = SeriesIdentifier.from_slug(data.get('series'))
@@ -258,10 +262,14 @@ class AliasHandler(BaseRequestHandler):
         if identifier is not None:
             return self._bad_request('Alias id should not be specified')
 
-        data = json_decode(self.request.body)
+        try:
+            data = json_decode(self.request.body)
+        except ValueError:
+            return self._bad_request('Invalid JSON body')
 
-        if not data or not all([data.get('series'), data.get('name'),
-                                data.get('type')]) or 'id' in data or data['type'] != 'local':
+        if (not isinstance(data, dict) or not all([data.get('series'), data.get('name'),
+                                                   data.get('type')])
+                or 'id' in data or data['type'] != 'local'):
             return self._bad_request('Invalid request body')
 
         series_identifier = SeriesIdentifier.from_slug(data.get('series'))
