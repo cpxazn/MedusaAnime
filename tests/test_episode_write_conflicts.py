@@ -1,7 +1,8 @@
 """Episode persistence against real concurrent writes and API renames."""
 import sqlite3
 
-from medusa import db
+from medusa import app, db, post_processor
+from medusa.common import Quality
 from medusa.tv.episode import Episode
 
 import pytest
@@ -148,3 +149,53 @@ def test_null_location_and_intentional_clear(library, organize_env):  # noqa: F8
     ep.save_to_db()
     row = con.selectOne('SELECT location, watched, file_size FROM tv_episodes')
     assert row == {'location': '', 'watched': 1, 'file_size': 0}
+
+
+@pytest.mark.parametrize('queued', [False, True])
+def test_equal_size_move_rejects_size_drift(library, organize_env, queued):  # noqa: F811
+    source = library(1, 'source.mkv')
+    target = source.with_name('manual.mkv')
+    target.write_bytes(b'x' * source.stat().st_size)
+    ep = detached(organize_env['series'])
+    ep.location = str(target)
+    if queued:
+        query = ep.get_sql()
+    con = db.DBConnection()
+    con.action('UPDATE tv_episodes SET file_size=999')
+    with pytest.raises(db.StaleRecordError):
+        if queued:
+            con.mass_action([query])
+        else:
+            ep.save_to_db()
+    assert ep.dirty
+    row = con.selectOne('SELECT location, file_size FROM tv_episodes')
+    assert row == {'location': str(source), 'file_size': 999}
+
+
+def test_equal_size_priority_replacement(library, organize_env, monkeypatch):  # noqa: F811
+    target = library(1, 'Example.S01E01.mkv')
+    ep = organize_env['series'].get_episode(1, 1)
+    source = organize_env['tmp_path'] / target.name
+    monkeypatch.setattr(app, 'RENAME_EPISODES', False)
+    monkeypatch.setattr(app, 'MOVE_ASSOCIATED_FILES', False)
+    monkeypatch.setattr(app, 'FREEZE_DOWNLOADED', True)
+    monkeypatch.setattr(post_processor.helpers, 'is_file_locked', lambda *a: False)
+    monkeypatch.setattr(Episode, 'proper_path', lambda self: target.stem)
+    for data in (b'first', b'other'):
+        source.write_bytes(data)
+        processor = post_processor.PostProcessor(str(source), process_method='copy', is_priority=True)
+        assert processor._replace(ep, Quality.HDTV, -1)
+        assert target.read_bytes() == data and source.read_bytes() == data
+        assert not ep.dirty
+        row = db.DBConnection().selectOne('SELECT location, file_size FROM tv_episodes')
+        assert row == {'location': str(target), 'file_size': len(data)}
+
+    # A third equal-size publication must still check the database and roll back.
+    con = db.DBConnection()
+    con.action('UPDATE tv_episodes SET file_size=999')
+    source.write_bytes(b'third')
+    processor = post_processor.PostProcessor(str(source), process_method='copy', is_priority=True)
+    with pytest.raises(db.StaleRecordError):
+        processor._replace(ep, Quality.HDTV, -1)
+    assert target.read_bytes() == b'other' and source.read_bytes() == b'third'
+    assert con.selectOne('SELECT file_size FROM tv_episodes')['file_size'] == 999

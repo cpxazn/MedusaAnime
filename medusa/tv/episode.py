@@ -1298,7 +1298,7 @@ class Episode(TV):
         patch = dict(zip(self.PATCH_STATE_FIELDS, self._patch_baseline))
         self._patch_baseline = tuple(getattr(self, k) if k in accepted else patch[k] for k in self.PATCH_STATE_FIELDS)
 
-    def _prepare_write(self, queued):
+    def _prepare_write(self, queued, *, install=False):
         values = self._write_values()
         key = self._write_key()
         baseline = self.__dict__.get('_write_baseline')
@@ -1314,6 +1314,10 @@ class Episode(TV):
             changed = values
         else:
             changed = {field: value for field, value in values.items() if value != baseline[field]}
+            # Publishing new bytes is a write even when path, size and metadata match.
+            # Bind both columns to their snapshot so a stale size cannot follow a move.
+            if install or 'location' in changed:
+                changed.update(location=values['location'], file_size=values['file_size'])
             # Preserve the detected language when a single subtitle has no language suffix.
             if queued and not app.SUBTITLES_MULTI and raw.get('subtitles') and values['subtitles']:
                 changed.pop('subtitles', None)
@@ -1343,10 +1347,10 @@ class Episode(TV):
 
         return db.CheckedWrite(sql, args, committed)
 
-    def get_sql(self):
-        """Stage a conditional episode write; mass_action acknowledges it after commit."""
-        if self.dirty:
-            return self._prepare_write(queued=True)
+    def get_sql(self, *, install=False):
+        """Stage a conditional edit or file install, acknowledged only after commit."""
+        if self.dirty or install:
+            return self._prepare_write(queued=True, install=install)
 
     def save_to_db(self):
         """Save edits without replaying unrelated fields from a detached snapshot."""
