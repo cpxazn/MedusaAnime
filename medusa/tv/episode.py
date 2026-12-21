@@ -752,6 +752,10 @@ class Episode(TV):
                 self._load_scene_numbering()
 
             self.reset_dirty()
+            values = self._write_values()
+            row = sql_results[0]
+            self._write_id = row.get('episode_id')
+            self._accept_fields(values, {field: row.get(field, value) for field, value in values.items()})
             return True
 
     def _load_scene_numbering(self):
@@ -1236,205 +1240,137 @@ class Episode(TV):
         )], [self.series])
         raise EpisodeDeletedException()
 
+    def _write_values(self):
+        return {
+            'indexerid': self.indexerid,
+            'name': self.name,
+            'description': self.description,
+            'subtitles': ','.join(self.subtitles),
+            'subtitles_searchcount': self.subtitles_searchcount,
+            'subtitles_lastsearch': self.subtitles_lastsearch,
+            'airdate': self.airdate.toordinal(),
+            'hasnfo': self.hasnfo,
+            'hastbn': self.hastbn,
+            'status': self.status,
+            'quality': self.quality,
+            'location': self.location,
+            'file_size': self.file_size,
+            'release_name': self.release_name,
+            'is_proper': self.is_proper,
+            'absolute_number': self.absolute_number,
+            'version': self.version,
+            'release_group': self.release_group,
+            'manually_searched': self.manually_searched,
+            'watched': self.watched,
+        }
+
+    def _write_key(self):
+        return {
+            'indexer': self.series.indexer,
+            'showid': self.series.series_id,
+            'season': self.season,
+            'episode': self.episode,
+        }
+
+    def _accept_fields(self, values, raw=None):
+        """Advance only committed fields, leaving unrelated pending edits intact."""
+        # Replace rather than mutate: rename previews use shallow copies.
+        self._write_baseline = dict(self.__dict__.get('_write_baseline', {}), **values)
+        self._write_raw = dict(self.__dict__.get('_write_raw', {}), **(values if raw is None else raw))
+
+    def _merge_committed(self, changed):
+        """Publish detached edits to a cached owner without losing its pending changes."""
+        baseline = self._write_baseline
+        current = self._write_values()
+        accepted = {}
+        for field, value in changed.items():
+            if current[field] != baseline[field]:
+                continue  # preserve local edit and its original conflict guard
+            accepted[field] = value
+            if field == 'subtitles':
+                value = value.split(',') if value else []
+            elif field == 'airdate':
+                value = date.fromordinal(value)
+            # Bypass the location setter: it probes disk and recomputes file_size.
+            attr = '_' + field if field in ('location', 'status') else field
+            object.__setattr__(self, attr, value)
+        self._accept_fields(accepted)
+        patch = dict(zip(self.PATCH_STATE_FIELDS, self._patch_baseline))
+        self._patch_baseline = tuple(getattr(self, k) if k in accepted else patch[k] for k in self.PATCH_STATE_FIELDS)
+
+    def _prepare_write(self, queued):
+        values = self._write_values()
+        key = self._write_key()
+        baseline = self.__dict__.get('_write_baseline')
+        raw = self.__dict__.get('_write_raw', {})
+        where = ' AND '.join(field + ' = ?' for field in key)
+        if baseline is None:
+            # A competing insert must not turn a new episode into a full-row overwrite.
+            record = dict(key, **values)
+            sql = ('INSERT INTO tv_episodes (' + ', '.join(record) + ') SELECT '
+                   + ', '.join(['?'] * len(record)) + ' WHERE NOT EXISTS '
+                   '(SELECT 1 FROM tv_episodes WHERE ' + where + ')')
+            args = list(record.values()) + list(key.values())
+            changed = values
+        else:
+            changed = {field: value for field, value in values.items() if value != baseline[field]}
+            # Preserve the detected language when a single subtitle has no language suffix.
+            if queued and not app.SUBTITLES_MULTI and raw.get('subtitles') and values['subtitles']:
+                changed.pop('subtitles', None)
+            if not changed:
+                self.reset_dirty()
+                return None
+            guards = {field: raw[field] for field in changed}
+            if {'file_size', 'hasnfo', 'hastbn'} & changed.keys():
+                guards['location'] = raw['location']
+            if self.__dict__.get('_write_id') is not None:
+                guards['episode_id'] = self._write_id
+            sql = ('UPDATE tv_episodes SET ' + ', '.join(field + ' = ?' for field in changed)
+                   + ' WHERE ' + where + ''.join(' AND ' + field + ' IS ?' for field in guards))
+            args = list(changed.values()) + list(key.values()) + list(guards.values())
+
+        def committed(lastrowid):
+            # Called under the DB lock: no database, filesystem, or TV.lock access.
+            if baseline is None:
+                self._write_id = lastrowid
+            self._accept_fields(changed)
+            cached = self.series.episodes.get(key['season'], {}).get(key['episode'])
+            if cached is not None and cached is not self and cached.__dict__.get('_write_id') == self.__dict__.get('_write_id'):
+                cached._merge_committed(changed)
+            # A batch may have waited while the owner made more edits.
+            if self._write_values() == values:
+                self.reset_dirty()
+
+        return db.CheckedWrite(sql, args, committed)
+
     def get_sql(self):
-        """Create SQL queue for this episode if any of its data has been changed since the last save."""
-        if not self.dirty:
-            log.debug('{id}: Not creating SQL query - record is not dirty',
-                      {'id': self.series.series_id})
-            return
-
-        try:
-            main_db_con = db.DBConnection()
-            rows = main_db_con.select(
-                'SELECT '
-                '  episode_id, '
-                '  subtitles '
-                'FROM '
-                '  tv_episodes '
-                'WHERE '
-                '  indexer = ?'
-                '  AND showid = ? '
-                '  AND season = ? '
-                '  AND episode = ?',
-                [self.series.indexer, self.series.series_id, self.season, self.episode])
-
-            ep_id = None
-            if rows:
-                ep_id = int(rows[0]['episode_id'])
-
-            if ep_id:
-                # use a custom update method to get the data into the DB for existing records.
-                # Multi or added subtitle or removed subtitles
-                if app.SUBTITLES_MULTI or not rows[0]['subtitles'] or not self.subtitles:
-                    sql_query = [
-                        'UPDATE '
-                        '  tv_episodes '
-                        'SET '
-                        '  indexerid = ?, '
-                        '  indexer = ?, '
-                        '  name = ?, '
-                        '  description = ?, '
-                        '  subtitles = ?, '
-                        '  subtitles_searchcount = ?, '
-                        '  subtitles_lastsearch = ?, '
-                        '  airdate = ?, '
-                        '  hasnfo = ?, '
-                        '  hastbn = ?, '
-                        '  status = ?, '
-                        '  quality = ?, '
-                        '  location = ?, '
-                        '  file_size = ?, '
-                        '  release_name = ?, '
-                        '  is_proper = ?, '
-                        '  showid = ?, '
-                        '  season = ?, '
-                        '  episode = ?, '
-                        '  absolute_number = ?, '
-                        '  version = ?, '
-                        '  release_group = ?, '
-                        '  manually_searched = ?, '
-                        '  watched = ? '
-                        'WHERE '
-                        '  episode_id = ?',
-                        [self.indexerid, self.indexer, self.name, self.description, ','.join(self.subtitles),
-                         self.subtitles_searchcount, self.subtitles_lastsearch, self.airdate.toordinal(), self.hasnfo,
-                         self.hastbn, self.status, self.quality, self.location, self.file_size, self.release_name,
-                         self.is_proper, self.series.series_id, self.season, self.episode, self.absolute_number,
-                         self.version, self.release_group, self.manually_searched, self.watched, ep_id]]
-                else:
-                    # Don't update the subtitle language when the srt file doesn't contain the
-                    # alpha2 code, keep value from subliminal
-                    sql_query = [
-                        'UPDATE '
-                        '  tv_episodes '
-                        'SET '
-                        '  indexerid = ?, '
-                        '  indexer = ?, '
-                        '  name = ?, '
-                        '  description = ?, '
-                        '  subtitles_searchcount = ?, '
-                        '  subtitles_lastsearch = ?, '
-                        '  airdate = ?, '
-                        '  hasnfo = ?, '
-                        '  hastbn = ?, '
-                        '  status = ?, '
-                        '  quality = ?, '
-                        '  location = ?, '
-                        '  file_size = ?, '
-                        '  release_name = ?, '
-                        '  is_proper = ?, '
-                        '  showid = ?, '
-                        '  season = ?, '
-                        '  episode = ?, '
-                        '  absolute_number = ?, '
-                        '  version = ?, '
-                        '  release_group = ?, '
-                        '  manually_searched = ?, '
-                        '  watched = ? '
-                        'WHERE '
-                        '  episode_id = ?',
-                        [self.indexerid, self.indexer, self.name, self.description,
-                         self.subtitles_searchcount, self.subtitles_lastsearch, self.airdate.toordinal(), self.hasnfo,
-                         self.hastbn, self.status, self.quality, self.location, self.file_size, self.release_name,
-                         self.is_proper, self.series.series_id, self.season, self.episode, self.absolute_number,
-                         self.version, self.release_group, self.manually_searched, self.watched, ep_id]]
-            else:
-                # use a custom insert method to get the data into the DB.
-                sql_query = [
-                    'INSERT OR IGNORE INTO '
-                    '  tv_episodes '
-                    '  (episode_id, '
-                    '  indexerid, '
-                    '  indexer, '
-                    '  name, '
-                    '  description, '
-                    '  subtitles, '
-                    '  subtitles_searchcount, '
-                    '  subtitles_lastsearch, '
-                    '  airdate, '
-                    '  hasnfo, '
-                    '  hastbn, '
-                    '  status, '
-                    '  quality, '
-                    '  location, '
-                    '  file_size, '
-                    '  release_name, '
-                    '  is_proper, '
-                    '  showid, '
-                    '  season, '
-                    '  episode, '
-                    '  absolute_number, '
-                    '  version, '
-                    '  release_group, '
-                    '  manually_searched, '
-                    '  watched) '
-                    'VALUES '
-                    '  ((SELECT episode_id FROM tv_episodes WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?), '
-                    '  ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?);',
-                    [self.series.indexer, self.series.series_id, self.season, self.episode, self.indexerid, self.series.indexer, self.name,
-                     self.description, ','.join(self.subtitles), self.subtitles_searchcount, self.subtitles_lastsearch,
-                     self.airdate.toordinal(), self.hasnfo, self.hastbn, self.status, self.quality, self.location,
-                     self.file_size, self.release_name, self.is_proper, self.series.series_id, self.season, self.episode,
-                     self.absolute_number, self.version, self.release_group, self.manually_searched, self.watched]]
-        except Exception as error:
-            log.error('{id}: Error while updating database: {error_msg!r}',
-                      {'id': self.series.series_id, 'error_msg': error})
-            self.reset_dirty()
-            return
-
-        self.reset_dirty()
-        return sql_query
+        """Stage a conditional episode write; mass_action acknowledges it after commit."""
+        if self.dirty:
+            return self._prepare_write(queued=True)
 
     def save_to_db(self):
-        """Save this episode to the database if any of its data has been changed since the last save."""
+        """Save edits without replaying unrelated fields from a detached snapshot."""
         if not self.dirty:
             return
-
-        log.debug('{id}: Saving episode to database: {show} {ep}',
-                  {'id': self.series.series_id,
-                   'show': self.series.name,
-                   'ep': episode_num(self.season, self.episode)})
-
         with episode_write_lock(self.series.indexer, self.series.series_id):
-            new_value_dict = {
-                'indexerid': self.indexerid,
-                'name': self.name,
-                'description': self.description,
-                'subtitles': ','.join(self.subtitles),
-                'subtitles_searchcount': self.subtitles_searchcount,
-                'subtitles_lastsearch': self.subtitles_lastsearch,
-                'airdate': self.airdate.toordinal(),
-                'hasnfo': self.hasnfo,
-                'hastbn': self.hastbn,
-                'status': self.status,
-                'quality': self.quality,
-                'location': self.location,
-                'file_size': self.file_size,
-                'release_name': self.release_name,
-                'is_proper': self.is_proper,
-                'absolute_number': self.absolute_number,
-                'version': self.version,
-                'release_group': self.release_group,
-                'manually_searched': self.manually_searched,
-                'watched': self.watched,
-            }
-
-            control_value_dict = {
-                'indexer': self.series.indexer,
-                'showid': self.series.series_id,
-                'season': self.season,
-                'episode': self.episode,
-            }
-
-            # use a custom update/insert method to get the data into the DB
-            main_db_con = db.DBConnection()
-            main_db_con.upsert('tv_episodes', new_value_dict, control_value_dict)
+            existing = '_write_baseline' in self.__dict__
+            query = self._prepare_write(queued=False)
+            if query is None:
+                return
+            connection = db.DBConnection()
+            connection.mass_action([query])
         self.series.invalidate_prev_airdate()
-
-        # Push an update with the updated episode to any open Web UIs through the WebSocket
-        ws.Message('episodeUpdated', self.to_json()).push()
-
-        self.reset_dirty()
+        payload = self.to_json()
+        if existing and self.series.episodes.get(self.season, {}).get(self.episode) is not self:
+            # A detached title edit must not advertise the obsolete path in the UI.
+            row = connection.selectOne('SELECT location, file_size, watched, quality FROM tv_episodes WHERE episode_id = ?',
+                                       [self._write_id])
+            if not row:
+                return
+            location = row['location'] or ''
+            payload['file'].update(location=location, name=os.path.basename(location), size=row['file_size'])
+            payload.update(watched=bool(row['watched']), quality=row['quality'])
+        ws.Message('episodeUpdated', payload).push()
 
     def full_path(self):
         """Return episode full path.

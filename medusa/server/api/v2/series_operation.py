@@ -251,12 +251,18 @@ class _RenameBatch(object):
         for row, preview in zip(group, previews):
             cached = self.series.episodes.get(row['season'], {}).get(row['episode'])
             if cached is not None:
-                if not cached.dirty or cached._location == row['location']:
-                    cached._location = destination
-                if not cached.dirty:
-                    object.__setattr__(cached, 'file_size', preview.file_size)
-                    object.__setattr__(cached, 'hasnfo', preview.hasnfo)
-                    object.__setattr__(cached, 'hastbn', preview.hastbn)
+                if cached.dirty and cached._location != row['location']:
+                    # Keep the old guard on a competing local replacement.
+                    continue
+                values = {'location': destination, 'file_size': preview.file_size,
+                          'hasnfo': preview.hasnfo, 'hastbn': preview.hastbn}
+                baseline = cached.__dict__.get('_write_baseline', {})
+                for field, value in list(values.items()):
+                    if field != 'location' and cached.dirty and getattr(cached, field) != baseline.get(field):
+                        del values[field]
+                        continue
+                    object.__setattr__(cached, '_location' if field == 'location' else field, value)
+                cached._accept_fields(values)
 
     def _publish(self, key, group, objects, cleanup):
         moves = self._pending_targets
