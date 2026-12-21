@@ -1002,30 +1002,30 @@ class QueueItemRename(ShowQueueItem):
             )
             return
 
-        ep_obj_rename_list = []
-
-        ep_obj_list = self.show.get_all_episodes(has_location=True)
-        for cur_ep_obj in ep_obj_list:
-            # Only want to rename if we have a location
-            if cur_ep_obj.location:
-                if cur_ep_obj.related_episodes:
-                    # do we have one of multi-episodes in the rename list already
-                    have_already = False
-                    for cur_related_ep in cur_ep_obj.related_episodes + [cur_ep_obj]:
-                        if cur_related_ep in ep_obj_rename_list:
-                            have_already = True
-                            break
-                    if not have_already:
-                        ep_obj_rename_list.append(cur_ep_obj)
-
-                else:
-                    ep_obj_rename_list.append(cur_ep_obj)
-
-        for cur_ep_obj in ep_obj_rename_list:
-            cur_ep_obj.rename()
+        for location, owners in self.show.get_all_episodes(rename_plan=True):
+            self._rename_group(location, owners)
 
         self.finish()
         ws.Message('QueueItemShow', self.to_json).push()
+
+    def _rename_group(self, location, owners):
+        planned_ids = {id(member) for member in owners}
+
+        def current(episode, *unused):
+            members = [episode] + episode.related_episodes
+            if len(owners) != len(planned_ids) or len(members) != len(owners):
+                return False
+            seen = set()
+            for member in members:
+                member_id = id(member)
+                if (member_id not in planned_ids or member_id in seen or member.location != location or
+                        self.show.episodes.get(member.season, {}).get(member.episode) is not member):
+                    return False
+                seen.add(member_id)
+            return True
+
+        if current(owners[0]):
+            owners[0].rename(guard=current, planned_siblings=owners[1:])
 
 
 class QueueItemSubtitle(ShowQueueItem):

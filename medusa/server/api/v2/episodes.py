@@ -255,6 +255,12 @@ def _sync_cached_episode(episode, state, accepted):
                 or (baseline is not None and getattr(episode, field) == baseline[index])):
             setattr(episode, field, state[field])
     episode._patch_baseline = tuple(state[field] for field in fields)
+    if '_write_baseline' in episode.__dict__:
+        values = {field: state[field] for field in fields}
+        values['airdate'] = values['airdate'].toordinal()
+        raw = dict(zip(fields, state['_raw']))
+        raw.update({field: values[field] for field in accepted})
+        episode._accept_fields(values, raw)
     episode.__dict__['_TV__dirty'] = was_dirty
 
 

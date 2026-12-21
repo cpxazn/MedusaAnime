@@ -125,7 +125,9 @@ class FixAnimeReleaseGroup(Rule):
                 continue
             if group:
                 rg_at = [m for m in matches.at_match(group) if m.name == 'release_group']
-                if rg_at and cleanup(group.value) == str(rg_at[0].value):
+                # Compare the literal bracket contents; cleanup() loses punctuation.
+                group_name = str(group.value)[1:-1].strip()
+                if rg_at and group_name == str(rg_at[0].value):
                     continue
 
             # don't use websites as release group
@@ -145,8 +147,7 @@ class FixAnimeReleaseGroup(Rule):
                 rg = copy.copy(groups[0])
                 rg.start = group.start
                 rg.end = group.end
-                # Strip brackets but preserve dots (cleanup() converts . to space)
-                rg.value = str(group.value).strip('[](){}').strip()
+                rg.value = group_name
                 rg.tags = ['anime']
                 to_append.append(rg)
             else:
@@ -157,6 +158,13 @@ class FixAnimeReleaseGroup(Rule):
                 # hyphenated segments beyond the captured value (e.g. Tsundere-Raws
                 # where value="Tsundere" but raw_span covers the full group name).
                 raw_text = matches.input_string[primary.raw_start:primary.raw_end]
+                # GuessIt can include the spaced delimiter in the raw span. Consume
+                # only that separator, not any hyphens belonging to the name.
+                separator = re.match(r'\s+-\s+', raw_text)
+                group_start = primary.raw_start
+                if separator:
+                    group_start += separator.end()
+                    raw_text = raw_text[separator.end():]
                 after_match = matches.input_string[primary.raw_end:]
                 # Check for -Word pattern in the text after the raw match
                 suffix_match = re.match(r'-([A-Za-z]+(?:-[A-Za-z]+)*)', after_match)
@@ -172,8 +180,8 @@ class FixAnimeReleaseGroup(Rule):
                     to_remove.extend(groups)
                     rg = copy.copy(primary)
                     rg.value = full_value
-                    rg.start = primary.raw_start
-                    rg.end = primary.raw_start + len(full_value)
+                    rg.start = group_start
+                    rg.end = group_start + len(full_value)
                     rg.tags = ['anime']
                     to_append.append(rg)
                 else:

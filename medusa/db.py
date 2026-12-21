@@ -42,6 +42,14 @@ class StaleRecordError(Exception):
     """A conditional batch write found a record that changed since it was read."""
 
 
+class CheckedWrite(list):
+    """A normal SQL pair requiring one affected row and a post-commit acknowledgement."""
+
+    def __init__(self, sql, args, committed):
+        super(CheckedWrite, self).__init__([sql, args])
+        self.committed = committed
+
+
 class DBConnection(object):
     def __init__(self, filename=None, suffix=None, row_type='dict'):
 
@@ -214,6 +222,9 @@ class DBConnection(object):
 
         # Remove Falsey types
         querylist = [q for q in querylist or [] if q]
+        checked = [(i, q) for i, q in enumerate(querylist) if isinstance(q, CheckedWrite)]
+        if checked and fetchall:
+            raise ValueError('Checked writes require cursor row counts.')
 
         sql_results = []
         attempt = 0
@@ -236,6 +247,8 @@ class DBConnection(object):
                             if logTransaction:
                                 logger.log(qu[0] + ' with args ' + str(qu[1]), logger.DEBUG)
                             sql_results.append(self._execute(qu[0], qu[1], fetchall=fetchall))
+                        if isinstance(qu, CheckedWrite) and sql_results[-1].rowcount != 1:
+                            raise StaleRecordError('Episode changed or disappeared; reload before retrying.')
                         if expected_rowcount is not None and sql_results[-1].rowcount != expected_rowcount:
                             raise StaleRecordError('A record changed while preparing a conditional batch write.')
                     if transaction_check is not None:
@@ -267,10 +280,18 @@ class DBConnection(object):
                     raise
 
                 except BaseException:
-                    if transaction_check is not None:
+                    if transaction_check is not None or checked:
                         self._try_rollback()
                     raise
 
+            # Never acknowledge a staged or rolled-back write, including busy retries.
+            for index, query in checked:
+                try:
+                    query.committed(sql_results[index].lastrowid)
+                except Exception as error:
+                    # The transaction is durable. Reporting a write failure now could
+                    # cause a caller to roll back files corresponding to committed rows.
+                    logger.log('Committed write cache sync failed: ' + ex(error), logger.ERROR)
             return sql_results
 
     def _try_rollback(self):

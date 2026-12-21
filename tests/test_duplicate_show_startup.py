@@ -12,21 +12,15 @@ from mock.mock import Mock
 
 import pytest
 
+from tests.series_schema import create_series_table
+
 
 @pytest.fixture
 def startup_database(monkeypatch, caplog):
     """Use real startup loading and Series construction with an isolated SQLite database."""
     connection = sqlite3.connect(':memory:')
     connection.row_factory = sqlite3.Row
-    columns = (
-        'show_name location network genre classification runtime quality airs status flatten_folders '
-        'paused startyear air_by_date lang subtitles notify_list imdb_id last_update_indexer dvdorder '
-        'rls_require_words rls_ignore_words sports anime scene default_ep_status plot airdate_offset '
-        'templates rls_ignore_exclude rls_require_exclude show_lists'
-    ).split()
-    connection.execute(
-        'CREATE TABLE tv_shows (show_id INTEGER PRIMARY KEY, indexer NUMERIC, indexer_id NUMERIC, '
-        + ', '.join(column + " DEFAULT ''" for column in columns) + ')')
+    create_series_table(connection)
     connection.execute('CREATE TABLE imdb_info (indexer NUMERIC, indexer_id NUMERIC)')
     database = Mock()
     database.select.side_effect = lambda sql, args=(): connection.execute(sql, args).fetchall()

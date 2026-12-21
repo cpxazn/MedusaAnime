@@ -1275,7 +1275,7 @@ class PostProcessor(object):
             cur_ep.location = os.path.join(dest_path, new_file_name)
             if not cur_ep.location or not os.path.isfile(cur_ep.location):
                 raise EpisodePostProcessingFailedException('Missing processed episode')
-            ep_sql = cur_ep.get_sql()
+            ep_sql = cur_ep.get_sql(install=True)
             if not ep_sql:
                 return None
             sql_l.append(ep_sql)
@@ -1307,7 +1307,7 @@ class PostProcessor(object):
         with ExitStack() as locks, ExitStack() as restore:
             for episode in sorted(episodes, key=id):
                 locks.enter_context(episode.lock)
-                # Episode.location recalculates size and get_sql resets dirty. Restore the
+                # Episode.location recalculates size and changes dirty state. Restore the
                 # original backing fields directly, without invoking either setter.
                 restore.callback(vars(episode).update, vars(episode).copy())
 

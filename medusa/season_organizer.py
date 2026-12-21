@@ -522,6 +522,7 @@ def _refresh_plexmatch(series, moved_episodes, all_db_rows):
             if not ep_obj:
                 continue
             ep_obj._location = row['location']
+            ep_obj._accept_fields({'location': row['location']})
             ep_obj.reset_dirty()
             rel = plex_metadata._episode_relative_location(ep_obj)
             if rel and existing_mappings[key] != rel:
@@ -906,6 +907,7 @@ def organize_season_folders(series):
                 if ep_obj is not None:
                     with ep_obj.lock:
                         ep_obj.location = new_path
+                        ep_obj._accept_fields({'location': new_path, 'file_size': unit['file_moves'][0][1][2]})
                         ep_obj.reset_dirty()
                     moved_ep_objects.append(ep_obj)
             moved.append({

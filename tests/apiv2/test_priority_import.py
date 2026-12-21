@@ -340,7 +340,7 @@ async def test_priority_transaction(staging, replacement, priority_db, tmp_path,
     other.commit()
     for ep in episodes:
         ep.location = location
-        ep.get_sql.side_effect = lambda ep=ep: [
+        ep.get_sql.side_effect = lambda ep=ep, *, install: [
             'UPDATE tv_episodes SET status=?,location=? WHERE episode=?', [ep.status, ep.location, ep.episode]]
     processor._find_info.return_value = (episodes[0].series, 1, [1, 2], Quality.FULLHDWEBDL, -1)
     for name in ('_find_info', '_get_ep_obj', '_priority_from_history', '_run_extra_scripts'):

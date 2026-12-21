@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-from medusa import app, db, helpers, rename_events
+from medusa import app, db, helpers, rename_events, rename_transaction
 from medusa.post_processor import PostProcessor
 from medusa.season_discovery import AssociationIndex
 from medusa.server.api.v2.series_operation import SeriesOperationHandler
@@ -490,7 +490,7 @@ def test_classification_during_move(library, monkeypatch, tmp_path, watched, cha
             competitor.symlink_to(target, target_is_directory=True)
         target.mkdir()
     subtitle.write_bytes(b'sub')
-    original = helpers.rename_ep_file
+    original = rename_transaction._publish
 
     def mutate(path, *args, **kwargs):
         result = original(path, *args, **kwargs)
@@ -507,7 +507,7 @@ def test_classification_during_move(library, monkeypatch, tmp_path, watched, cha
                 target.write_bytes(b'competitor')
         return result
 
-    monkeypatch.setattr(helpers, 'rename_ep_file', mutate)
+    monkeypatch.setattr(rename_transaction, '_publish', mutate)
     rename('s1e1', 's1e2')
     one, two = [Path(row['location']) for row in _db_rows()]
     assert not first.exists() and not second.exists()
@@ -598,7 +598,7 @@ def test_late_subtitle_during_reconciliation(library, monkeypatch, boundary):
     subtitle = second.with_suffix('.en.srt')
     devices = {first.stat().st_dev} if boundary == 'move' else set()
     monkeypatch.setattr(rename_events, '_local_devices', lambda: devices)
-    original = helpers.rename_ep_file if boundary == 'move' else os.listdir
+    original = rename_transaction._retire if boundary == 'move' else os.listdir
     injected = []
 
     def inject(path, *args, **kwargs):
@@ -609,7 +609,7 @@ def test_late_subtitle_during_reconciliation(library, monkeypatch, boundary):
         return result
 
     if boundary == 'move':
-        monkeypatch.setattr(helpers, 'rename_ep_file', inject)
+        monkeypatch.setattr(rename_transaction, '_retire', inject)
     else:
         monkeypatch.setattr(os, 'listdir', inject)
     rename('s1e1', 's1e2')

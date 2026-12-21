@@ -2,8 +2,8 @@
 
 from __future__ import unicode_literals
 
-import re
 import logging
+import re
 
 from medusa.logger.adapters.style import BraceAdapter
 
