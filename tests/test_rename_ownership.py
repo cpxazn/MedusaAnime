@@ -3,7 +3,7 @@
 import sqlite3
 from pathlib import Path
 
-from medusa import db, helpers
+from medusa import db, rename_transaction
 from medusa.post_processor import PostProcessor
 from medusa.server.api.v2 import series_operation
 from medusa.tv.episode import Episode
@@ -53,7 +53,8 @@ def test_dirty_cache_requires_persistence(library, organize_env, monkeypatch, fa
             rename('s1e1')
     else:
         rename('s1e1')
-    assert target.read_bytes() == b'source.mkv'
+    assert (source if failure else target).read_bytes() == b'source.mkv'
+    assert not (target if failure else source).exists()
     assert _db_rows()[0]['location'] == str(source if failure else target)
     assert cached.location == _db_rows()[0]['location']
     assert (cached.name, cached.release_name, cached.file_size, cached.dirty) == ('Pending edit', 'Unsaved', 12345, True)
@@ -209,7 +210,7 @@ def test_concurrent_metadata(library, organize_env, monkeypatch, during_scan):  
     del cache[2]
     con = db.DBConnection()
     preloaded = []
-    move = helpers.rename_ep_file
+    move = rename_transaction._publish
     scan = PostProcessor.list_associated_files
 
     def edit():
@@ -230,7 +231,7 @@ def test_concurrent_metadata(library, organize_env, monkeypatch, during_scan):  
             edit()
         return files
 
-    monkeypatch.setattr(helpers, 'rename_ep_file', during_move)
+    monkeypatch.setattr(rename_transaction, '_publish', during_move)
     monkeypatch.setattr(PostProcessor, 'list_associated_files', during_discovery)
     rename('s1e1', 's1e2')
     row = con.selectOne('SELECT watched, location FROM tv_episodes WHERE episode = 2')
