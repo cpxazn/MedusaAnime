@@ -335,12 +335,51 @@ def _retire(source, retained, target, after, digest, public, target_parent, *,
 class _Parents:
     """Keep directory handles alive through rollback, including newly created parents."""
 
-    def __init__(self, stack, root):
+    def __init__(self, stack, root, recovery_fd=None):
         self.stack = stack
         self.handles = {}
         self.created = {}
+        self.notify_created = []
+        self.recovery_fd = recovery_fd
         self.root = os.path.abspath(root)
         self.pin(self.root, create=False)
+
+    def _create_dir(self, base, name, flags):
+        mode = stat.S_IMODE(os.fstat(base).st_mode)
+        if self.recovery_fd is not None:
+            stage_name = 'dir-{0}'.format(secrets.token_hex(12))
+            os.mkdir(stage_name, 0o700, dir_fd=self.recovery_fd)
+            stage_fd = None
+            try:
+                stage_fd = os.open(stage_name, flags, dir_fd=self.recovery_fd)
+                os.fchmod(stage_fd, mode)
+                error = _renameat2_noreplace(self.recovery_fd, stage_name, base, name)
+            except BaseException:
+                if stage_fd is not None:
+                    os.close(stage_fd)
+                try:
+                    os.rmdir(stage_name, dir_fd=self.recovery_fd)
+                except OSError:
+                    pass
+                raise
+            if error == 0:
+                return stage_fd, True, True
+            os.close(stage_fd)
+            try:
+                os.rmdir(stage_name, dir_fd=self.recovery_fd)
+            except OSError:
+                pass
+            if error == errno.EEXIST:
+                return os.open(name, flags, dir_fd=base), False, False
+            if error not in _NO_RENAMEAT2_ERRNOS and error != errno.EXDEV:
+                raise OSError(error, os.strerror(error), stage_name, None, name)
+        try:
+            os.mkdir(name, mode, dir_fd=base)
+        except FileExistsError:
+            return os.open(name, flags, dir_fd=base), False, False
+        # Without atomic RENAME_NOREPLACE, another process can swap the public
+        # directory between mkdir and open; never chmod or rmdir it on rollback.
+        return os.open(name, flags, dir_fd=base), False, True
 
     def pin(self, path, create=True):
         if path in self.handles:
@@ -353,12 +392,13 @@ class _Parents:
         except FileNotFoundError:
             if not create or base is None:
                 raise
-            os.mkdir(name, dir_fd=base)
-            fd = os.open(name, flags, dir_fd=base)
+            fd, verified, notify = self._create_dir(base, name, flags)
             self.stack.callback(os.close, fd)
-            self.created[path] = base
             self.handles[path] = fd
-            os.fchmod(fd, stat.S_IMODE(os.fstat(base).st_mode))
+            if verified:
+                self.created[path] = base
+            if notify:
+                self.notify_created.append(path)
             return fd
         self.stack.callback(os.close, fd)
         self.handles[path] = fd
@@ -516,6 +556,7 @@ def publish_group(root, moves, cleanup=None):
         directories = _Parents(stack, root)
         recovery_fd, recovery_created = _open_recovery(directories.handles[directories.root], create=True)
         stack.callback(os.close, recovery_fd)
+        directories.recovery_fd = recovery_fd
         recovery_dir = os.path.join(directories.root, _RECOVERY_DIR)
         state = {'retired': True, 'captures': (recovery_dir, recovery_created), 'committed': False}
 
@@ -532,7 +573,7 @@ def publish_group(root, moves, cleanup=None):
                 parent = directories.pin(os.path.dirname(os.path.abspath(target)))
                 published.append(_link(source, target, before, parent, recovery_fd, recovery_dir))
                 directories.verify()
-            yield verify, tuple(directories.created), state
+            yield verify, tuple(directories.notify_created), state
         except BaseException:
             if not state['committed']:
                 for item in reversed(published):
