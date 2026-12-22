@@ -158,6 +158,41 @@ async def test_search_pages(http_client, create_url, mal):
 
 
 @pytest.mark.gen_test
+async def test_search_non_divisible_cap_follows_next_to_partial_final_page(
+        http_client, create_url, mal):
+    def search(url, params, **kwargs):
+        offset = params['offset']
+        end = min(offset + params['limit'], 25)
+        response = _page(range(offset + 1, end + 1), end if end < 25 else None)
+        body = response.json()
+        for item in body['data']:
+            item['node']['start_season']['year'] = 2020
+        response._content = json.dumps(body).encode()
+        return response
+
+    mal.side_effect = search
+    parameters = {'q': 'Title', 'source': 'myanimelist', 'fields': 'animeId',
+                  'limit': 20, 'maxResults': 25}
+    first = await http_client.fetch(create_url('/anime/search', page=1, **parameters))
+    assert first.code == 200
+    assert [row['animeId'] for row in json.loads(first.body)] == list(range(1, 21))
+    assert first.headers['X-Pagination-Total'] == '2'
+    assert 'rel="next"' in first.headers['Link']
+
+    second = await http_client.fetch(create_url('/anime/search', page=2, **parameters))
+    assert second.code == 200
+    assert [row['animeId'] for row in json.loads(second.body)] == list(range(21, 26))
+    assert second.headers['X-Pagination-Count'] == '25'
+    assert 'rel="next"' not in second.headers['Link']
+
+    calls_before_rejected_page = mal.call_count
+    third = await http_client.fetch(
+        create_url('/anime/search', page=3, **parameters), raise_error=False)
+    assert third.code == 400
+    assert mal.call_count == calls_before_rejected_page
+
+
+@pytest.mark.gen_test
 async def test_catalog_projection_reuses_complete_season(http_client, create_url, mal, monkeypatch):
     lookup = Mock(wraps=anime_matcher.mapped_tvdb_id)
     monkeypatch.setattr(anime_matcher, 'mapped_tvdb_id', lookup)

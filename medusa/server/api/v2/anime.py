@@ -68,6 +68,10 @@ class AnimeHandler(BaseRequestHandler):
     #: Boolean request flags accepted on the add endpoints (body-only, strict JSON booleans)
     BOOLEAN_FLAGS = ('dry_run', 'verify')
 
+    #: Bound MAL catalog reads while keeping HTTP page size independent.
+    MAL_SEARCH_DEFAULT_MAX_RESULTS = 200
+    MAL_SEARCH_MAX_RESULTS = 1000
+
     #: resource name
     name = 'anime'
     #: identifier
@@ -99,6 +103,19 @@ class AnimeHandler(BaseRequestHandler):
             include_details = self._parse_boolean(self.get_argument('includeDetails', default=False))
             fields = self._parse_fields(self.get_argument('fields', default=None))
             limit = self._get_limit(default=20)
+            fetch_limit = None
+            if source == 'myanimelist':
+                page = self._get_page()
+                max_results = self._parse(
+                    self.get_argument('maxResults', default=self.MAL_SEARCH_DEFAULT_MAX_RESULTS), int)
+                if max_results < 1 or max_results > self.MAL_SEARCH_MAX_RESULTS:
+                    return self._bad_request('maxResults must be between 1 and {0}'.format(
+                        self.MAL_SEARCH_MAX_RESULTS))
+                page_start = (page - 1) * limit
+                if page_start >= max_results:
+                    return self._bad_request(
+                        'Requested page exceeds maxResults; increase maxResults or reduce page/limit')
+                fetch_limit = max_results
 
             if not query:
                 return self._bad_request('Search query parameter "q" is required')
@@ -110,8 +127,9 @@ class AnimeHandler(BaseRequestHandler):
             try:
                 include_details = include_details or bool(fields)
                 if source == 'myanimelist':
-                    # MAL has no total count; collect the catalog before sorting and slicing locally.
-                    results = client.search(query, include_details=include_details, prefer_api=True)
+                    # Sort a bounded catalog before applying independent page slicing.
+                    results = client.search(
+                        query, include_details=include_details, limit=fetch_limit, prefer_api=True)
                 else:
                     results = client.search(query, include_details=include_details, limit=limit)
             except Exception as error:

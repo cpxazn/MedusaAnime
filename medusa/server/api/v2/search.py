@@ -385,8 +385,9 @@ class SearchHandler(BaseRequestHandler):
         }
 
     @staticmethod
-    def _admission_item(item):
-        segment = getattr(item, 'segment', [])
+    def _admission_item(item, segment=None):
+        if segment is None:
+            segment = getattr(item, 'segment', [])
         episodes = segment if isinstance(segment, (list, tuple, set)) else [segment]
         identifiers = []
         for episode in episodes:
@@ -408,6 +409,13 @@ class SearchHandler(BaseRequestHandler):
 
     @classmethod
     def _record_admission(cls, admission, item, outcome):
+        details = getattr(item, '_admission_details', None)
+        if details is not None:
+            for bucket in ('queued', 'already_queued'):
+                episodes = details.get(bucket, [])
+                if episodes:
+                    admission[bucket].append(cls._admission_item(item, episodes))
+            return
         bucket = 'already_queued' if outcome == 'already_queued' else (
             'queued' if outcome == 'queued' else 'rejected'
         )

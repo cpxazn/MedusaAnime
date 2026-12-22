@@ -347,6 +347,45 @@ async def test_manual_admission_reports_partial_and_duplicate_outcomes(
     assert len(json.loads(second.body)['admission']['already_queued']) == 1
 
 
+@pytest.mark.gen_test
+async def test_backlog_merge_admission_preserves_requested_episodes(
+        search_dependencies, http_client, create_url, auth_headers, monkeypatch):
+    """A merged request reports only the episodes it actually submitted."""
+    from medusa.search.queue import BacklogQueueItem, ForcedSearchQueue
+
+    dependencies = search_dependencies
+    episodes = {}
+    for number in (1, 2, 3):
+        episode = Mock(season=1, episode=number, identifier='s01e{0:02d}'.format(number))
+        episode.to_json.return_value = {'season': 1, 'episode': number}
+        episode.mass_update_episode_status.return_value = ['UPDATE episode SET status = ?', [WANTED]]
+        episodes[number] = episode
+    dependencies.series.to_json.return_value = {}
+    dependencies.lookup_episode.side_effect = lambda series, number, db_only=False: episodes[number.episode]
+    queue = ForcedSearchQueue()
+    monkeypatch.setattr(search, 'BacklogQueueItem', BacklogQueueItem)
+    monkeypatch.setattr(
+        search.app, 'forced_search_queue_scheduler', SimpleNamespace(action=queue))
+
+    first = await http_client.fetch(
+        create_url('/search/backlog', admission=1), method='PUT',
+        body=json.dumps({'showSlug': 'tvmaze538', 'episodes': ['s01e01', 's01e02']}),
+        **auth_headers
+    )
+    second = await http_client.fetch(
+        create_url('/search/backlog', admission=1), method='PUT',
+        body=json.dumps({'showSlug': 'tvmaze538', 'episodes': ['s01e02', 's01e03']}),
+        **auth_headers
+    )
+
+    assert first.code == 202
+    assert second.code == 202
+    admission = json.loads(second.body)['admission']
+    assert admission['already_queued'][0]['episodes'] == ['s01e02']
+    assert admission['queued'][0]['episodes'] == ['s01e03']
+    assert [episode.episode for episode in queue.queue[0].segment] == [1, 2, 3]
+
+
 def test_episode_selection_deduplicates_without_equality_calls(monkeypatch):
     """Repeated and overlapping selectors produce one segment per resolved row."""
     class NoEqualityEpisode(object):
