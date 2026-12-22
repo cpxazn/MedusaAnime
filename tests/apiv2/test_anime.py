@@ -124,6 +124,35 @@ async def test_search_client_error_returns_500(http_client, create_url):
     assert response.code == 500
 
 
+@pytest.mark.gen_test
+async def test_mal_search_uses_bounded_catalog_for_requested_page(http_client, create_url):
+    anime = _make_anime(anime_id=1, source='myanimelist', title_english='Naruto', year=2002)
+    mock_client = MagicMock()
+    mock_client.search.return_value = [anime]
+
+    with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
+        with patch('medusa.helpers.anime_matcher.AnimeMatcher.match_anime_to_show', return_value=None):
+            url = create_url('/anime/search', q='naruto', source='myanimelist', limit=20, page=2, maxResults=40)
+            response = await http_client.fetch(url, raise_error=False)
+
+    assert response.code == 200
+    mock_client.search.assert_called_once_with(
+        'naruto', include_details=False, limit=40, prefer_api=True)
+
+
+@pytest.mark.gen_test
+async def test_mal_search_rejects_pages_beyond_fetch_cap(http_client, create_url):
+    mock_client = MagicMock()
+
+    with patch.object(AnimeHandler, '_get_client', return_value=mock_client):
+        url = create_url('/anime/search', q='naruto', source='myanimelist', limit=20, page=2, maxResults=20)
+        response = await http_client.fetch(url, raise_error=False)
+
+    assert response.code == 400
+    assert 'maxResults' in json.loads(response.body)['error']
+    mock_client.search.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # GET /anime/seasonal
 # ---------------------------------------------------------------------------

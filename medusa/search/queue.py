@@ -107,21 +107,171 @@ def _segments_match(segment, other_segment):
     return segment == other_segment
 
 
-def _admission_matches(item, show=None, segment=None, action=None, mode=None):
+def _admission_matches(item, show=None, segment=None, action=None, mode=None, down_cur_quality=None):
     """Check whether a queued item carries the same search admission.
 
     A None argument acts as a wildcard, keeping the historic (show, segment)
     lookups working while new callers pass the full identity.
     """
-    if show is not None and _series_identity(item.show) != _series_identity(show):
+    if show is not None and (not hasattr(item, 'show')
+                             or _series_identity(item.show) != _series_identity(show)):
         return False
     if action is not None and getattr(item, 'action_id', None) != action:
         return False
     if mode is not None and getattr(item, 'manual_search_type', None) != mode:
         return False
+    if down_cur_quality is not None and isinstance(item, FailedQueueItem):
+        if bool(getattr(item, 'down_cur_quality', False)) != bool(down_cur_quality):
+            return False
     if segment is None:
         return True
+    if not hasattr(item, 'segment'):
+        return False
     return _segments_match(getattr(item, 'segment', None), segment)
+
+
+def _segment_list(segment):
+    """Return a segment as a list without invoking episode equality."""
+    return list(segment) if isinstance(segment, (list, tuple)) else [segment]
+
+
+def _item_is_running(item):
+    """Return whether an item has started or is still alive."""
+    if getattr(item, 'inProgress', False) or getattr(item, 'started', None):
+        return True
+    is_alive = getattr(item, 'is_alive', None)
+    return bool(is_alive()) if callable(is_alive) else False
+
+
+def _can_merge_automatic_items(first, second):
+    """Only compatible pending automatic searches may share a queue item."""
+    if type(first) is not type(second) or not isinstance(first, (BacklogQueueItem, FailedQueueItem)):
+        return False
+    if _series_identity(first.show) != _series_identity(second.show):
+        return False
+    if getattr(first, 'action_id', None) != getattr(second, 'action_id', None):
+        return False
+    # Failed retries can request different quality-replacement behavior. Do
+    # not silently broaden that behavior while combining their segments.
+    if hasattr(first, 'down_cur_quality') or hasattr(second, 'down_cur_quality'):
+        if getattr(first, 'down_cur_quality', False) != getattr(second, 'down_cur_quality', False):
+            return False
+    return True
+
+
+def _combined_segments(segments):
+    """Return a stable, deduplicated union without mutating any source item."""
+    combined = []
+    seen = set()
+    for segment in segments:
+        for episode in _segment_list(segment):
+            identity = _segment_identity([episode])
+            if not identity:
+                return None
+            key = identity[0]
+            if key not in seen:
+                seen.add(key)
+                combined.append(episode)
+    return combined
+
+
+def _merge_pending_automatic(queue, item):
+    """Merge compatible pending automatic items without partial publication.
+
+    The caller holds ``queue.lock``. Discarded items retain their original
+    segment for request-specific admission responses and delegate completion
+    to the surviving pending item. No episode JSON is rendered until the full
+    union has been computed, so a rendering failure cannot leave a partial
+    queue mutation.
+    """
+    if not isinstance(item, (BacklogQueueItem, FailedQueueItem)):
+        return False
+    if item is getattr(queue, 'current_item', None):
+        return False
+    if _item_is_running(item) or getattr(item, '_completion_item', None) is not None:
+        return False
+    if any(candidate is item for candidate in queue.queue):
+        return True
+
+    incoming_identities = _segment_identity(item.segment)
+    if not incoming_identities:
+        return False
+
+    # Build an identity index for compatible pending items, then walk the
+    # connected component containing this request. This finds transitive
+    # overlaps without repeatedly rendering queue items.
+    identity_map = {}
+    for candidate in queue.queue:
+        if candidate is getattr(queue, 'current_item', None) or _item_is_running(candidate):
+            continue
+        if getattr(candidate, '_completion_item', None) is not None:
+            continue
+        if not _can_merge_automatic_items(candidate, item):
+            continue
+        identities = _segment_identity(candidate.segment)
+        if identities is None:
+            continue
+        for identity in identities:
+            identity_map.setdefault(identity, []).append(candidate)
+
+    selected_ids = set()
+    seen_identities = set(incoming_identities)
+    pending_identities = list(incoming_identities)
+    position = 0
+    while position < len(pending_identities):
+        identity = pending_identities[position]
+        position += 1
+        for candidate in identity_map.get(identity, ()):
+            if id(candidate) in selected_ids:
+                continue
+            selected_ids.add(id(candidate))
+            for candidate_identity in _segment_identity(candidate.segment) or ():
+                if candidate_identity not in seen_identities:
+                    seen_identities.add(candidate_identity)
+                    pending_identities.append(candidate_identity)
+
+    selected = [candidate for candidate in queue.queue if id(candidate) in selected_ids]
+    if not selected:
+        return False
+
+    target = selected[0]
+    combined = _combined_segments(
+        [target.segment, item.segment] + [candidate.segment for candidate in selected[1:]]
+    )
+    if combined is None:
+        return False
+    existing_identities = set()
+    for candidate in selected:
+        for episode in _segment_list(candidate.segment):
+            identity = _segment_identity([episode])
+            if identity:
+                existing_identities.add(identity[0])
+    queued = []
+    already_queued = []
+    for episode in _segment_list(item.segment):
+        identity = _segment_identity([episode])
+        if identity and identity[0] in existing_identities:
+            already_queued.append(episode)
+        else:
+            queued.append(episode)
+    serialized = [episode.to_json() for episode in combined]
+    remaining = [
+        candidate for candidate in queue.queue
+        if candidate is target or id(candidate) not in selected_ids
+    ]
+
+    # Publication happens only after every fallible serialization is complete.
+    queue.queue[:] = remaining
+    for candidate in selected:
+        if candidate is not target:
+            candidate._completion_item = target
+    item._completion_item = target
+    item._admission_details = {'queued': queued, 'already_queued': already_queued}
+    target.segment = combined
+    json_data = getattr(target, '_to_json', None)
+    if isinstance(json_data, dict):
+        json_data['segment'] = serialized
+    return True
 
 
 def _submit_snatch(snatch_queue_item):
@@ -194,6 +344,50 @@ def _queue_item_is_active(item):
     return bool(alive
                 or getattr(item, 'inProgress', False)
                 or getattr(item, 'success', None) is None)
+
+
+def _exact_current_match(queue, item):
+    """Match an exact active admission before considering pending merges."""
+    current = getattr(queue, 'current_item', None)
+    if current is item:
+        return True
+    if current is None or not _queue_item_is_active(current):
+        return False
+    return _admission_matches(
+        current, item.show, item.segment, item.action_id,
+        getattr(item, 'manual_search_type', None),
+        getattr(item, 'down_cur_quality', None),
+    )
+
+
+def _exact_admission_item(queue, item):
+    """Return the active or pending item with the same admission, if any."""
+    current = getattr(queue, 'current_item', None)
+    if current is not None and _queue_item_is_active(current) and _admission_matches(
+            current, item.show, item.segment, item.action_id,
+            getattr(item, 'manual_search_type', None),
+            getattr(item, 'down_cur_quality', None)):
+        return current
+    for candidate in queue.queue:
+        if _item_is_running(candidate):
+            continue
+        if _admission_matches(
+                candidate, item.show, item.segment, item.action_id,
+                getattr(item, 'manual_search_type', None),
+                getattr(item, 'down_cur_quality', None)):
+            return candidate
+    return None
+
+
+def _delegate_automatic_completion(item, target):
+    """Make an absorbed automatic request observe the surviving job's result."""
+    if not isinstance(item, _AutomaticSearchQueueItem) or item is target:
+        return
+    item._completion_item = target
+    item._admission_details = {
+        'queued': [],
+        'already_queued': _segment_list(item.segment),
+    }
 
 
 def _snatch_release_identity(item):
@@ -283,19 +477,20 @@ class SearchQueue(generic_queue.GenericQueue):
         self.queue_name = 'SEARCHQUEUE'
         self.force = False
 
-    def is_in_queue(self, show, segment, action=None, mode=None):
+    def is_in_queue(self, show, segment, action=None, mode=None, down_cur_quality=None):
         """Check if a search for this show and segment is already queued.
 
         :param show: Series the admission belongs to.
         :param segment: Episode or list of episodes to search for.
         :param action: Only match items with this action (e.g. BACKLOG_SEARCH).
         :param mode: Only match manual searches with this mode ('episode'/'season').
+        :param down_cur_quality: Only match failed retries with this quality policy.
         """
         with self.lock:
             return any(
                 isinstance(cur_item, (BacklogQueueItem, FailedQueueItem,
                                       SnatchQueueItem, ManualSearchQueueItem))
-                and _admission_matches(cur_item, show, segment, action, mode)
+                and _admission_matches(cur_item, show, segment, action, mode, down_cur_quality)
                 for cur_item in self.queue
             )
 
@@ -352,6 +547,12 @@ class SearchQueue(generic_queue.GenericQueue):
     def add_item(self, item):
         """Add item to queue."""
         with self.lock:
+            if item is self.current_item:
+                log.debug('Item is already the current queue item, skipping')
+                return
+            if _item_is_running(item):
+                log.debug('Item is already running, skipping')
+                return
             if isinstance(item, DailySearchQueueItem):
                 if not self.is_dailysearch_in_progress():
                     generic_queue.GenericQueue.add_item(self, item)
@@ -362,8 +563,20 @@ class SearchQueue(generic_queue.GenericQueue):
                     generic_queue.GenericQueue.add_item(self, item)
                 else:
                     log.debug('Proper search already in the queue or in progress, skipping')
-            elif isinstance(item, (BacklogQueueItem, FailedQueueItem,
-                                   SnatchQueueItem, ManualSearchQueueItem)) \
+            elif isinstance(item, (BacklogQueueItem, FailedQueueItem)):
+                if getattr(item, '_completion_item', None) is not None:
+                    log.debug('Automatic search was already absorbed into a queued item')
+                else:
+                    admission_item = _exact_admission_item(self, item)
+                    if admission_item is not None:
+                        _delegate_automatic_completion(item, admission_item)
+                        log.debug('Automatic search already queued or running, skipping')
+                    elif not _merge_pending_automatic(self, item):
+                        generic_queue.GenericQueue.add_item(self, item)
+                    else:
+                        log.debug('Pending automatic search merged, skipping')
+            elif isinstance(item, (SnatchQueueItem, ManualSearchQueueItem)) \
+                    and not _exact_current_match(self, item) \
                     and not self.is_in_queue(item.show, item.segment, item.action_id,
                                              getattr(item, 'manual_search_type', None)):
                 generic_queue.GenericQueue.add_item(self, item)
@@ -392,25 +605,26 @@ class ForcedSearchQueue(generic_queue.GenericQueue):
         if _queue_item_is_active(self.current_item):
             yield self.current_item
 
-    def is_in_queue(self, show, segment, action=None, mode=None):
+    def is_in_queue(self, show, segment, action=None, mode=None, down_cur_quality=None):
         """Verify if the show and segment (episode or number of episodes) are scheduled.
 
         :param show: Series the admission belongs to.
         :param segment: Episode or list of episodes to search for.
         :param action: Only match items with this action (e.g. FAILED_SEARCH).
         :param mode: Only match manual searches with this mode ('episode'/'season').
+        :param down_cur_quality: Only match failed retries with this quality policy.
         """
         with self.lock:
-            return any(_admission_matches(cur_item, show, segment, action, mode)
+            return any(_admission_matches(cur_item, show, segment, action, mode, down_cur_quality)
                        for cur_item in self._active_searches_locked())
 
-    def is_ep_in_queue(self, segment, show=None, action=None, mode=None):
+    def is_ep_in_queue(self, segment, show=None, action=None, mode=None, down_cur_quality=None):
         """Verify if the show and segment (episode or number of episodes) are scheduled.
 
         Without a show this matches the segment on any series, as before.
         """
         with self.lock:
-            return any(_admission_matches(cur_item, show, segment, action, mode)
+            return any(_admission_matches(cur_item, show, segment, action, mode, down_cur_quality)
                        for cur_item in self._active_searches_locked())
 
     def is_show_in_queue(self, show):
@@ -473,17 +687,31 @@ class ForcedSearchQueue(generic_queue.GenericQueue):
     def add_item(self, item):
         """Add a search item and return its atomic admission outcome.
 
-        The return value is intentionally additive for existing callers, which
-        may ignore it.  Duplicate checks include pending and running items and
-        retain the search-mode identity used by manual episode/season searches.
+        Pending automatic backlog/failed items with overlapping episodes are
+        merged without touching active work. Manual searches with overlapping
+        but non-identical segments remain independent; identical admissions
+        retain the existing deduplication contract.
         """
         with self.lock:
+            if item is self.current_item:
+                log.debug('Item is already the current queue item, skipping')
+                return 'already_queued'
+            if _item_is_running(item):
+                log.debug('Item is already running, skipping')
+                return 'already_queued'
             if not isinstance(item, (ManualSearchQueueItem, FailedQueueItem, BacklogQueueItem)):
                 log.debug('Unsupported item in forced search queue, skipping')
                 return 'rejected'
-            if self.is_ep_in_queue(item.segment, item.show, item.action_id,
-                                   getattr(item, 'manual_search_type', None)):
-                log.debug('Item already in the queue, skipping')
+            if getattr(item, '_completion_item', None) is not None:
+                log.debug('Item was already absorbed into another queue item')
+                return 'already_queued'
+            admission_item = _exact_admission_item(self, item)
+            if admission_item is not None:
+                _delegate_automatic_completion(item, admission_item)
+                log.debug('Item already in the queue or running, skipping')
+                return 'already_queued'
+            if _merge_pending_automatic(self, item):
+                log.debug('Pending automatic search merged into an existing item')
                 return 'already_queued'
             generic_queue.GenericQueue.add_item(self, item)
             return 'queued'
@@ -913,12 +1141,32 @@ class SnatchQueueItem(generic_queue.QueueItem):
                 self.finish()
 
 
-class BacklogQueueItem(generic_queue.QueueItem):
+class _AutomaticSearchQueueItem(generic_queue.QueueItem):
+    """Automatic search item with completion delegation for merged waiters."""
+
+    def __init__(self, *args, **kwargs):
+        self._completion_item = None
+        generic_queue.QueueItem.__init__(self, *args, **kwargs)
+
+    @property
+    def success(self):
+        """Observe the surviving job when this request was absorbed."""
+        target = getattr(self, '_completion_item', None)
+        if target is not None and target is not self:
+            return target.success
+        return self._success
+
+    @success.setter
+    def success(self, value):
+        self._success = value
+
+
+class BacklogQueueItem(_AutomaticSearchQueueItem):
     """Backlog queue item class."""
 
     def __init__(self, show, segment):
         """Initialize the class."""
-        generic_queue.QueueItem.__init__(self, u'Backlog', BACKLOG_SEARCH)
+        _AutomaticSearchQueueItem.__init__(self, u'Backlog', BACKLOG_SEARCH)
         self.priority = generic_queue.QueuePriorities.LOW
         self.name = 'BACKLOG-{indexer_id}'.format(indexer_id=show.indexerid)
 
@@ -1006,12 +1254,12 @@ class BacklogQueueItem(generic_queue.QueueItem):
         self.finish()
 
 
-class FailedQueueItem(generic_queue.QueueItem):
+class FailedQueueItem(_AutomaticSearchQueueItem):
     """Failed queue item class."""
 
     def __init__(self, show, segment, down_cur_quality=False):
         """Initialize the class."""
-        generic_queue.QueueItem.__init__(self, u'Retry', FAILED_SEARCH)
+        _AutomaticSearchQueueItem.__init__(self, u'Retry', FAILED_SEARCH)
         self.priority = generic_queue.QueuePriorities.HIGH
         self.name = 'RETRY-{indexer_id}'.format(indexer_id=show.indexerid)
 
@@ -1055,7 +1303,10 @@ class FailedQueueItem(generic_queue.QueueItem):
 
             # If it is wanted, self.down_cur_quality doesnt matter
             # if it isn't wanted, we need to make sure to not overwrite the existing ep that we reverted to!
-            search_result = search_providers(self.show, self.segment, forced_search=True)
+            search_result = search_providers(
+                self.show, self.segment, forced_search=True,
+                down_cur_quality=self.down_cur_quality,
+            )
 
             if search_result:
                 snatch_outcomes = []

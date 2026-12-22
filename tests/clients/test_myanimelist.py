@@ -6,6 +6,8 @@ from unittest.mock import MagicMock
 
 from medusa.clients.myanimelist import MyAnimeListClient
 
+import pytest
+
 
 def test_search_api_maps_enriched_fields():
     client = MyAnimeListClient.__new__(MyAnimeListClient)
@@ -70,3 +72,73 @@ def test_search_api_returns_none_when_official_api_disabled():
     client.use_official_api = False
 
     assert client._search_api('naruto') is None
+
+
+def test_search_api_stops_at_the_requested_result_limit():
+    client = MyAnimeListClient.__new__(MyAnimeListClient)
+    client.use_official_api = True
+
+    def page(url, params):
+        offset = params['offset']
+        count = 100
+        return {
+            'data': [
+                {'node': {'id': offset + index + 1, 'title': 'Show {0}'.format(offset + index + 1)}}
+                for index in range(count)
+            ],
+            'paging': {
+                'next': 'https://api.myanimelist.net/v2/anime?offset=100&limit=100'
+            } if offset == 0 else {},
+        }
+
+    client._api_get = MagicMock(side_effect=page)
+    results = client._search_api('naruto', limit=150)
+
+    assert len(results) == 150
+    assert client._api_get.call_count == 2
+    assert [call.kwargs['params']['offset'] for call in client._api_get.call_args_list] == [0, 100]
+    assert all(call.kwargs['params']['limit'] == 100 for call in client._api_get.call_args_list)
+
+
+def test_search_api_page_cap_prevents_duplicate_result_paging():
+    client = MyAnimeListClient.__new__(MyAnimeListClient)
+    client.use_official_api = True
+
+    def page(url, params):
+        offset = params['offset']
+        return {
+            'data': [{'node': {'id': 1, 'title': 'Duplicate'}} for _ in range(100)],
+            'paging': {'next': 'https://api.myanimelist.net/v2/anime?offset={0}&limit=100'.format(offset + 100)},
+        }
+
+    client._api_get = MagicMock(side_effect=page)
+    with pytest.raises(RuntimeError, match='Incomplete MyAnimeList list'):
+        client._search_api('naruto', limit=150)
+
+    assert client._api_get.call_count == 2
+
+
+def test_search_api_budget_returns_bounded_partial_catalog_with_unique_progress():
+    client = MyAnimeListClient.__new__(MyAnimeListClient)
+    client.use_official_api = True
+    page_sizes = [99, 100]
+
+    def page(url, params):
+        offset = params['offset']
+        size = page_sizes.pop(0)
+        ids = range(offset + 1, offset + size + 1)
+        next_offset = offset + size
+        return {
+            'data': [{'node': {'id': anime_id, 'title': 'Show {0}'.format(anime_id)}}
+                     for anime_id in ids],
+            'paging': {
+                'next': 'https://api.myanimelist.net/v2/anime?offset={0}&limit=100'.format(next_offset)
+            },
+        }
+
+    client._api_get = MagicMock(side_effect=page)
+    results = client._search_api('naruto', limit=200)
+
+    assert len(results) == 199
+    assert client._api_get.call_count == 2
+    assert [call.kwargs['params']['offset'] for call in client._api_get.call_args_list] == [0, 99]

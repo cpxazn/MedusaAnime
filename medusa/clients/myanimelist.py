@@ -373,11 +373,14 @@ class MyAnimeListClient(AnimeSource):
         return text_fields(node, 'synopsis', 'media_type', 'status', 'start_date', 'end_date')
 
     def _api_list(self, url, params, limit=None):
-        """Collect a complete MAL list in source order, or fail without publishing a prefix."""
+        """Collect a bounded MAL list in source order, or fail on invalid pages."""
         results = {}
         offset = 0
         size = min(limit or self.API_PAGE_SIZE, self.API_PAGE_SIZE)
-        for _ in range(self.API_MAX_PAGES):
+        max_pages = self.API_MAX_PAGES
+        if limit:
+            max_pages = min(max_pages, (limit + size - 1) // size)
+        for _ in range(max_pages):
             query = dict(params, offset=offset, limit=size)
             payload = self._api_get(url, params=query)
             if payload is None:
@@ -397,7 +400,7 @@ class MyAnimeListClient(AnimeSource):
                     raise RuntimeError('Incomplete MyAnimeList entry at offset {0}'.format(offset))
                 results.setdefault(anime.anime_id, anime)
                 if limit and len(results) >= limit:
-                    return list(results.values())
+                    return list(results.values())[:limit]
 
             paging = payload.get('paging', {})
             if not isinstance(paging, dict):
@@ -416,6 +419,10 @@ class MyAnimeListClient(AnimeSource):
             if len(results) == previous:
                 raise RuntimeError('Incomplete MyAnimeList list: paging made no progress')
 
+        if limit:
+            # A bounded search may return a partial catalog when its request
+            # budget is exhausted; seasonal callers still require completeness.
+            return list(results.values())[:limit]
         raise RuntimeError('Incomplete MyAnimeList list: page limit reached')
 
     def get_seasonal(self, year: int, season: str, source_sort: Optional[str] = None) -> List[AnimeSeries]:
