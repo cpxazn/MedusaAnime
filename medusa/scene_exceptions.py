@@ -11,6 +11,7 @@ import os
 import threading
 import time
 from collections import defaultdict, namedtuple
+from collections.abc import Mapping
 from os.path import join
 
 from medusa import app, db
@@ -29,6 +30,8 @@ logger.logger.addHandler(logging.NullHandler())
 
 exceptions_cache = defaultdict(lambda: defaultdict(set))
 exceptions_cache_lock = threading.RLock()
+# Serialize rebuilds without holding the live-cache lock during DB I/O.
+exceptions_cache_refresh_lock = threading.RLock()
 exceptions_cache_revision = 0
 VALID_XEM_ORIGINS = {'anidb', 'tvdb', }
 safe_session = MedusaSafeSession()
@@ -124,44 +127,62 @@ def refresh_exceptions_cache(series_obj=None):
 
     :param series_obj: Series Object. If passed only exceptions for this show are refreshed.
     """
+    main_db_con = db.DBConnection()
+    filename = getattr(main_db_con, 'filename', None)
+    if filename is not None and db._transaction_depth(filename):
+        after_commit = getattr(main_db_con, 'after_commit', None)
+        if callable(after_commit):
+            after_commit(refresh_exceptions_cache, series_obj)
+        return
+
+    # A separate rebuild lock preserves refresh ordering without making the
+    # live cache lock wait on SQLite. The second refresh therefore reads the
+    # newer committed rows instead of allowing an older read to swap last.
+    with exceptions_cache_refresh_lock:
+        _refresh_exceptions_cache(series_obj, main_db_con)
+
+
+def _refresh_exceptions_cache(series_obj, main_db_con):
     global exceptions_cache_revision
     logger.info('Updating exception_cache and exception_season_cache')
 
-    with exceptions_cache_lock:
-        main_db_con = db.DBConnection()
-        query = """
-            SELECT indexer, series_id, title, season, custom
-            FROM scene_exceptions
-        """
-        where = []
-        identity = None
+    query = """
+        SELECT indexer, series_id, title, season, custom
+        FROM scene_exceptions
+    """
+    where = []
+    identity = None
 
-        if series_obj:
-            identity = series_identity(series_obj)
-            query += ' WHERE indexer = ? AND series_id = ?'
-            where = list(identity)
+    if series_obj:
+        identity = series_identity(series_obj)
+        query += ' WHERE indexer = ? AND series_id = ?'
+        where = list(identity)
 
+    exceptions = main_db_con.select(query, where) or []
+
+    # Build the replacement cache before touching the live cache.
+    replacement = _build_exceptions_cache(exceptions)
+
+    # Repair legacy rows stored with NULL or non-canonical negative seasons.
+    needs_repair = any(
+        _season_needs_repair(
+            exception.get('season') if hasattr(exception, 'get') else exception['season']
+        )
+        for exception in exceptions
+    )
+    if needs_repair:
+        repair = 'UPDATE scene_exceptions SET season = -1 WHERE (season IS NULL OR season < -1)'
+        repair_args = []
+        if identity:
+            repair += ' AND indexer = ? AND series_id = ?'
+            repair_args = list(identity)
+        main_db_con.action(repair, repair_args)
         exceptions = main_db_con.select(query, where) or []
-
-        # Build the replacement cache before touching the live cache.
         replacement = _build_exceptions_cache(exceptions)
 
-        # Repair legacy rows stored with NULL or non-canonical negative seasons.
-        needs_repair = any(
-            _season_needs_repair(
-                exception.get('season') if hasattr(exception, 'get') else exception['season']
-            )
-            for exception in exceptions
-        )
-        if needs_repair:
-            repair = 'UPDATE scene_exceptions SET season = -1 WHERE (season IS NULL OR season < -1)'
-            repair_args = []
-            if identity:
-                repair += ' AND indexer = ? AND series_id = ?'
-                repair_args = list(identity)
-            main_db_con.action(repair, repair_args)
-
-        # Swap only after the query, repair and build have all succeeded.
+    # Never hold the cache lock while acquiring the DB lock. The replacement
+    # is ready, so the live cache swap is the only operation under this lock.
+    with exceptions_cache_lock:
         if series_obj:
             exceptions_cache[identity] = replacement.get(identity, defaultdict(set))
         else:
@@ -175,8 +196,7 @@ def refresh_exceptions_cache(series_obj=None):
 
 def refresh_series_exceptions_cache(indexer, series_id):
     """Refresh the exceptions cache for one series identity from the local database."""
-    with exceptions_cache_lock:
-        refresh_exceptions_cache(SimpleSeriesIdentity(indexer, series_id))
+    refresh_exceptions_cache(SimpleSeriesIdentity(indexer, series_id))
 
 
 class SimpleSeriesIdentity(object):
@@ -328,6 +348,32 @@ def get_scene_exception_by_name(series_name):
                 return title_exception
 
 
+def validate_scene_exceptions(series_obj, scene_exceptions):
+    """Validate and normalize a complete alias payload without DB writes."""
+    indexer, series_id = series_identity(series_obj)
+    try:
+        exceptions = list(scene_exceptions)
+    except TypeError:
+        raise ValueError('Scene exceptions must be a list.')
+
+    normalized = []
+    seen = set()
+    for exception in exceptions:
+        if not isinstance(exception, Mapping):
+            raise ValueError('Each scene exception must be an object.')
+        title = exception.get('title')
+        season = normalize_season(exception.get('season'))
+        custom = exception.get('custom', 0)
+        key = (title, season)
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(TitleException(
+            title=title, season=season, indexer=indexer, series_id=series_id, custom=bool(custom)
+        ))
+    return normalized
+
+
 def update_scene_exceptions(series_obj, scene_exceptions):
     """
     Update database with all show scene exceptions by indexer_id.
@@ -337,38 +383,26 @@ def update_scene_exceptions(series_obj, scene_exceptions):
     """
     logger.info('Updating scene exceptions...')
 
+    normalized = validate_scene_exceptions(series_obj, scene_exceptions)
     indexer, series_id = series_identity(series_obj)
     main_db_con = db.DBConnection()
-
-    # Apply the delete and inserts in one transaction; refresh the cache only after commit.
     queries = [[
         'DELETE FROM scene_exceptions '
         'WHERE series_id=? AND indexer=?',
         [series_id, indexer]
     ]]
-    seen = set()
 
-    for exception in scene_exceptions:
-        # A change has been made to the scene exception list.
-        title = exception.get('title')
-        season = normalize_season(exception.get('season'))
-        custom = exception.get('custom', 0)
-
-        # Prevent adding duplicate scene exceptions.
-        key = (title, season)
-        if key in seen:
-            continue
-        seen.add(key)
-
+    for exception in normalized:
         queries.append([
             'INSERT INTO scene_exceptions '
             '(indexer, series_id, title, season, custom) '
             'VALUES (?,?,?,?,?)',
-            [indexer, series_id, title, season, custom]
+            [indexer, series_id, exception.title, exception.season, exception.custom]
         ])
 
     main_db_con.mass_action(queries, logTransaction=True)
-    refresh_exceptions_cache(series_obj)
+    main_db_con.after_commit(refresh_exceptions_cache, series_obj)
+    return normalized
 
 
 def retrieve_exceptions(force=False, exception_type=None):

@@ -3,6 +3,7 @@
 from __future__ import unicode_literals
 
 import logging
+import re
 
 from medusa.black_and_white_list import (
     check_release_group,
@@ -25,6 +26,7 @@ from medusa.common import (
     WANTED,
     statusStrings,
 )
+from medusa.helper.exceptions import EpisodeNotFoundException, MultipleEpisodesInDatabaseException
 from medusa.logger.adapters.style import BraceAdapter
 from medusa.server.api.v2.base import BaseRequestHandler
 from medusa.server.api.v2.series import SeriesHandler
@@ -258,14 +260,34 @@ class SeriesReleaseHandler(BaseRequestHandler):
             raw = data.get(field, 1)
             if isinstance(raw, bool):
                 return None, None, self._bad_request('Invalid {0}'.format(field))
-            try:
+            if isinstance(raw, int):
+                parsed = raw
+            elif isinstance(raw, str) and re.fullmatch(r'\d+', raw):
                 parsed = int(raw)
-            except (TypeError, ValueError):
+            else:
                 return None, None, self._bad_request('Invalid {0}'.format(field))
             if parsed < 0:
                 return None, None, self._bad_request('Invalid {0}'.format(field))
             values.append(parsed)
         return values[0], values[1], None
+
+    def _library_episode(self, series, season, episode):
+        """Resolve an API episode without falling through to indexer loading."""
+        from medusa.tv.episode import _get_episode_with_optional_db_only
+
+        try:
+            ep_obj = _get_episode_with_optional_db_only(
+                series, True, legacy_args=(season, episode), season=season, episode=episode
+            )
+        except MultipleEpisodesInDatabaseException:
+            return None, self._conflict(
+                'Episode {s}x{e:02d} is ambiguous in the database'.format(s=season, e=episode)
+            )
+        except EpisodeNotFoundException:
+            return None, self._not_found('Episode {s}x{e:02d} not found'.format(s=season, e=episode))
+        if isinstance(ep_obj, str) or not ep_obj:
+            return None, self._not_found('Episode {s}x{e:02d} not found'.format(s=season, e=episode))
+        return ep_obj, None
 
     def _search(self, series_slug):
         """Return cached release results or explicitly admit a search when cold.
@@ -285,9 +307,9 @@ class SeriesReleaseHandler(BaseRequestHandler):
         if error_response is not None:
             return error_response
 
-        ep_obj = series.get_episode(season, episode)
-        if isinstance(ep_obj, str) or not ep_obj:
-            return self._not_found('Episode {s}x{e:02d} not found'.format(s=season, e=episode))
+        ep_obj, error_response = self._library_episode(series, season, episode)
+        if error_response is not None:
+            return error_response
 
         episode_info = self._build_episode_info(season, episode, ep_obj)
         if not episode_info['searchAppropriate']:
@@ -421,9 +443,9 @@ class SeriesReleaseHandler(BaseRequestHandler):
         if error_response is not None:
             return error_response
 
-        ep_obj = series.get_episode(season, episode)
-        if isinstance(ep_obj, str) or not ep_obj:
-            return self._not_found('Episode {s}x{e:02d} not found'.format(s=season, e=episode))
+        ep_obj, error_response = self._library_episode(series, season, episode)
+        if error_response is not None:
+            return error_response
 
         episode_info = self._build_episode_info(season, episode, ep_obj)
         config = self._get_release_config(series)

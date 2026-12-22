@@ -29,6 +29,8 @@ from medusa.common import (
     UNSET,
     WANTED,
 )
+from medusa.helper.exceptions import EpisodeNotFoundException, MultipleEpisodesInDatabaseException
+from medusa.indexers.exceptions import IndexerError
 from medusa.search import manual
 from medusa.tv.series import Series
 
@@ -821,3 +823,80 @@ async def test_diagnose_matches_whitelist_and_counts_with_surrounding_whitespace
     assert response.code == 200
     assert data['diagnosis']['code'] == 'config_ok'
     assert '1 releases available' in data['diagnosis']['summary']
+
+
+@pytest.mark.gen_test
+@pytest.mark.parametrize('path', ['/series/tvdb123/release/search', '/series/tvdb123/release/diagnose'])
+@pytest.mark.parametrize('value', [0.5, 1.9, '1.9', '1.0', '-0.5', True, None, {}, [], '+1', ' 1 ', '-0'])
+async def test_release_rejects_fractional_and_non_integer_selectors(
+        http_client, create_url, auth_headers, queue_env, fake_series, path, value):
+    fake_series()
+    response, _ = await _post(
+        http_client, create_url, auth_headers, path, {'season': 1, 'episode': value}
+    )
+
+    assert response.code == 400
+    assert queue_env.added == []
+
+
+@pytest.mark.gen_test
+async def test_release_accepts_integer_zero_and_numeric_strings(
+        http_client, create_url, auth_headers, queue_env, fake_series, monkeypatch):
+    from unittest.mock import Mock
+
+    series = fake_series()
+    lookup = Mock(return_value=None)
+    monkeypatch.setattr(series, 'get_episode', lookup)
+
+    response, _ = await _post(
+        http_client, create_url, auth_headers, '/series/tvdb123/release/search',
+        {'season': '0', 'episode': '0'}
+    )
+
+    assert response.code == 404
+    lookup.assert_called_once_with(0, 0)
+    assert queue_env.added == []
+
+
+@pytest.mark.gen_test
+@pytest.mark.parametrize('path', ['/series/tvdb123/release/search', '/series/tvdb123/release/diagnose'])
+async def test_release_missing_and_ambiguous_rows_are_not_server_errors(
+        http_client, create_url, auth_headers, queue_env, fake_series, monkeypatch, path):
+    series = fake_series()
+
+    def missing(season, episode):
+        raise EpisodeNotFoundException('missing')
+
+    monkeypatch.setattr(series, 'get_episode', missing)
+    response, _ = await _post(
+        http_client, create_url, auth_headers, path, {'season': 1, 'episode': 2}
+    )
+    assert response.code == 404
+
+    def ambiguous(season, episode):
+        raise MultipleEpisodesInDatabaseException('duplicate')
+
+    monkeypatch.setattr(series, 'get_episode', ambiguous)
+    response, _ = await _post(
+        http_client, create_url, auth_headers, path, {'season': 1, 'episode': 2}
+    )
+    assert response.code == 409
+    assert queue_env.added == []
+
+
+@pytest.mark.gen_test
+async def test_release_does_not_misclassify_upstream_lookup_failure(
+        http_client, create_url, auth_headers, queue_env, fake_series, monkeypatch):
+    series = fake_series()
+
+    def upstream_error(season, episode):
+        raise IndexerError('upstream unavailable')
+
+    monkeypatch.setattr(series, 'get_episode', upstream_error)
+    response, _ = await _post(
+        http_client, create_url, auth_headers, '/series/tvdb123/release/search',
+        {'season': 1, 'episode': 1}
+    )
+
+    assert response.code == 500
+    assert queue_env.added == []

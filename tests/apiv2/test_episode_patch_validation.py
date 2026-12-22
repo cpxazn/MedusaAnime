@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 from datetime import date
 
-from medusa import app, db, ws
+from medusa import app, db, scene_exceptions, ws
 from medusa.common import (
     ARCHIVED,
     DOWNLOADED,
@@ -28,7 +28,7 @@ from medusa.common import (
 from medusa.databases import cache_db, main_db
 from medusa.indexers.config import INDEXER_TVDBV2
 from medusa.indexers.exceptions import IndexerError
-from medusa.tv.episode import Episode
+from medusa.tv.episode import Episode, RelativeNumber
 from medusa.tv.series import Series
 
 import pytest
@@ -622,6 +622,37 @@ async def test_multi_patch_uncached_existing_episode_is_updated(
 
 
 @pytest.mark.gen_test
+async def test_multi_patch_uncached_legacy_series_override_is_updated(
+        episode_patch_env, http_client, create_url, auth_headers, monkeypatch):
+    """A legacy Series override cannot break cold batch lookup or abort the row."""
+    env = episode_patch_env
+    env['add_episode'](1, 1, status=SKIPPED)
+    series = env['series']
+    assert series.episodes == {}
+
+    def legacy_get_episode(season, episode):
+        raise AssertionError('legacy override must not receive db_only')
+
+    monkeypatch.setattr(series, 'get_episode', legacy_get_episode)
+
+    response = await patch_episodes(
+        http_client, create_url, auth_headers, '/series/tvdb123/episodes',
+        {'s01e01': {'status': WANTED}}
+    )
+
+    assert response.code == 207
+    assert json.loads(response.body) == {
+        's01e01': {'status': 200, 'accepted': {'status': WANTED}, 'rejected': {}}
+    }
+    assert env['persisted'](1, 1)['status'] == WANTED
+    assert env['save_calls'] == []
+    assert [
+        (event[0], event[1]['identifier'], event[1]['status'])
+        for event in env['ws_events']
+    ] == [('episodeUpdated', 's01e01', 'Wanted')]
+
+
+@pytest.mark.gen_test
 @pytest.mark.parametrize('status_name, status_code, expected_constant', [
     ('wanted', 3, WANTED),
     ('skipped', 5, SKIPPED),
@@ -1075,34 +1106,35 @@ async def test_multi_patch_concurrent_change_and_delete_do_not_stop_batch(
     episode_patch_env['add_episode'](1, 2, status=WANTED, cached=True)
     episode_patch_env['add_episode'](1, 3, status=WANTED, cached=True)
     raced = set()
-    original_select = db.DBConnection.select
+    original_mass_action = db.DBConnection.mass_action
 
-    def racing_select(connection, query, args=None):
-        rows = original_select(connection, query, args)
-        if query.startswith('SELECT status, quality, watched') and 'FROM tv_episodes' in query and args:
-            season, episode = args[2], args[3]
-            if season == 1 and episode in (1, 2) and (season, episode) not in raced:
-                raced.add((season, episode))
-                racer = sqlite3.connect(str(episode_patch_env['db_path']))
-                try:
-                    if episode == 1:
-                        racer.execute(
-                            'UPDATE tv_episodes SET status = ? '
-                            'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?',
-                            (IGNORED, 1, 123, 1, 1)
-                        )
-                    else:
-                        racer.execute(
-                            'DELETE FROM tv_episodes '
-                            'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?',
-                            (1, 123, 1, 2)
-                        )
-                    racer.commit()
-                finally:
-                    racer.close()
-        return rows
+    def racing_mass_action(connection, querylist, *args, **kwargs):
+        for query, query_args in querylist:
+            if (query.startswith('UPDATE tv_episodes SET status') and len(query_args) > 4
+                    and query_args[1:3] == [1, 123]):
+                season, episode = query_args[3], query_args[4]
+                if season == 1 and episode in (1, 2) and (season, episode) not in raced:
+                    raced.add((season, episode))
+                    racer = sqlite3.connect(str(episode_patch_env['db_path']))
+                    try:
+                        if episode == 1:
+                            racer.execute(
+                                'UPDATE tv_episodes SET status = ? '
+                                'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?',
+                                (IGNORED, 1, 123, 1, 1)
+                            )
+                        else:
+                            racer.execute(
+                                'DELETE FROM tv_episodes '
+                                'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?',
+                                (1, 123, 1, 2)
+                            )
+                        racer.commit()
+                    finally:
+                        racer.close()
+        return original_mass_action(connection, querylist, *args, **kwargs)
 
-    monkeypatch.setattr(db.DBConnection, 'select', racing_select)
+    monkeypatch.setattr(db.DBConnection, 'mass_action', racing_mass_action)
 
     response = await patch_episodes(
         http_client, create_url, auth_headers, '/series/tvdb123/episodes',
@@ -1443,3 +1475,303 @@ async def test_batch_middle_write_failure(
     if abort:
         outcomes['s01e02'] = {'status': 500, 'accepted': {}, 'rejected': body['s01e02']}
     assert json.loads(response.body) == outcomes
+
+
+def test_db_only_lookup_loads_cold_row_and_returns_none_for_missing(episode_patch_env):
+    env = episode_patch_env
+    env['add_episode'](1, 1, status=WANTED, cached=False)
+    env['series'].episodes.clear()
+
+    found = Episode.find_by_series_and_episode(env['series'], RelativeNumber(1, 1), db_only=True)
+    missing = Episode.find_by_series_and_episode(env['series'], RelativeNumber(1, 99), db_only=True)
+
+    assert found is not None
+    assert (found.season, found.episode) == (1, 1)
+    assert missing is None
+
+
+def test_db_only_lookup_bypasses_legacy_series_override(episode_patch_env, monkeypatch):
+    """An older Series override cannot turn a library-only lookup upstream."""
+    env = episode_patch_env
+    env['add_episode'](1, 1, status=WANTED, cached=False)
+    series = env['series']
+    series.episodes.clear()
+
+    def legacy_get_episode(*args, **kwargs):
+        raise AssertionError('legacy lookup should not be called')
+
+    monkeypatch.setattr(series, 'get_episode', legacy_get_episode)
+
+    found = Episode.find_by_series_and_episode(series, RelativeNumber(1, 1), db_only=True)
+    missing = Episode.find_by_series_and_episode(series, RelativeNumber(1, 99), db_only=True)
+
+    assert found is not None
+    assert (found.season, found.episode) == (1, 1)
+    assert missing is None
+
+
+@pytest.mark.gen_test
+async def test_batch_warm_selectors_use_one_fused_read_each(
+        episode_patch_env, http_client, create_url, auth_headers, monkeypatch):
+    env = episode_patch_env
+    env['add_episode'](1, 1, status=WANTED, cached=True)
+    env['add_episode'](1, 2, status=WANTED, cached=True)
+    reads = []
+    original_select = db.DBConnection.select
+
+    def recording_select(connection, query, args=None):
+        if 'FROM tv_episodes' in query:
+            reads.append(query)
+        return original_select(connection, query, args)
+
+    monkeypatch.setattr(db.DBConnection, 'select', recording_select)
+    response = await patch_episodes(
+        http_client, create_url, auth_headers, '/series/tvdb123/episodes',
+        {'s01e01': {'status': SKIPPED}, 's01e02': {'status': SKIPPED}}
+    )
+
+    assert response.code == 207
+    assert len(reads) == 2
+    assert all('identity_count' in query for query in reads)
+    assert env['persisted'](1, 1)['status'] == SKIPPED
+    assert env['persisted'](1, 2)['status'] == SKIPPED
+
+
+@pytest.mark.gen_test
+async def test_batch_absolute_selector_rejects_duplicate_identity_without_writes(
+        episode_patch_env, http_client, create_url, auth_headers):
+    env = episode_patch_env
+    env['add_episode'](1, 1, status=WANTED, cached=True, absolute_number=1)
+    env['add_episode'](1, 2, status=WANTED, cached=True, absolute_number=1)
+
+    response = await patch_episodes(
+        http_client, create_url, auth_headers, '/series/tvdb123/episodes',
+        {'e1': {'status': SKIPPED}}
+    )
+
+    payload = json.loads(response.body)
+    assert response.code == 207
+    assert payload['e1']['status'] == 404
+    assert env['persisted'](1, 1)['status'] == WANTED
+    assert env['persisted'](1, 2)['status'] == WANTED
+    assert env['ws_events'] == []
+
+
+async def _patch_series(http_client, create_url, auth_headers, body):
+    return await http_client.fetch(
+        create_url('/series/tvdb123'), method='PATCH', body=json.dumps(body),
+        headers={'Content-Type': 'application/json'}, raise_error=False, **auth_headers
+    )
+
+
+@pytest.mark.gen_test
+async def test_mixed_series_patch_commits_release_and_normal_fields_together(
+        episode_patch_env, http_client, create_url, auth_headers):
+    env = episode_patch_env
+    series = env['series']
+
+    response = await _patch_series(http_client, create_url, auth_headers, {
+        'language': 'ja',
+        'config': {'paused': True, 'release': {'blacklist': ['NewBad']}},
+    })
+
+    assert response.code == 200
+    con = sqlite3.connect(str(env['db_path']))
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute('SELECT lang, paused FROM tv_shows WHERE indexer = 1 AND indexer_id = 123').fetchone()
+        keywords = [r[0] for r in con.execute(
+            'SELECT keyword FROM blacklist WHERE show_id = 123 AND indexer_id = 1'
+        )]
+    finally:
+        con.close()
+    assert (row['lang'], row['paused']) == ('ja', 1)
+    assert 'NewBad' in keywords
+    assert series.lang == 'ja'
+    assert series.paused == 1
+    assert 'NewBad' in series.release_groups.blacklist
+
+
+@pytest.mark.gen_test
+async def test_mixed_series_patch_failure_rolls_back_db_and_memory(
+        episode_patch_env, http_client, create_url, auth_headers, monkeypatch):
+    env = episode_patch_env
+    series = env['series']
+    old_lang = series.lang
+    old_paused = series.paused
+    original_action = db.DBConnection.action
+    injected = []
+
+    def failing_action(connection, query, args=None, **kwargs):
+        if query.startswith('UPDATE [tv_shows]') and not injected:
+            injected.append(query)
+            raise sqlite3.OperationalError('injected later series save failure')
+        return original_action(connection, query, args, **kwargs)
+
+    monkeypatch.setattr(db.DBConnection, 'action', failing_action)
+    response = await _patch_series(http_client, create_url, auth_headers, {
+        'language': 'ja',
+        'config': {'paused': True, 'release': {'blacklist': ['NewBad']}},
+    })
+
+    assert response.code == 500
+    assert injected
+    con = sqlite3.connect(str(env['db_path']))
+    con.row_factory = sqlite3.Row
+    try:
+        row = con.execute('SELECT lang, paused FROM tv_shows WHERE indexer = 1 AND indexer_id = 123').fetchone()
+        keywords = [r[0] for r in con.execute(
+            'SELECT keyword FROM blacklist WHERE show_id = 123 AND indexer_id = 1'
+        )]
+    finally:
+        con.close()
+    assert (row['lang'], row['paused']) == (old_lang, old_paused)
+    assert 'NewBad' not in keywords
+    assert series.lang == old_lang
+    assert series.paused == old_paused
+    assert 'NewBad' not in series.release_groups.blacklist
+    assert env['ws_events'] == []
+
+
+def _prepare_webui_series(env):
+    series = env['series']
+    series.init_search_templates()
+    # Materialize the lazy policy object before taking the rollback snapshot.
+    series.release_groups.load()
+    series.reset_dirty()
+    env['ws_events'][:] = []
+    return series
+
+
+def _webui_patch_payload():
+    return {
+        'language': 'ja',
+        'config': {
+            'aliases': [{'title': 'NewAlias', 'season': -1, 'custom': 1}],
+            'paused': True,
+            'searchTemplates': [{
+                'template': '%SN Custom%0XE',
+                'title': 'CustomTitle',
+                'season': -1,
+                'enabled': True,
+                'default': False,
+                'seasonSearch': False,
+            }],
+            'release': {'blacklist': ['NewBad']},
+        },
+    }
+
+
+def _raw_series_rows(db_path):
+    con = sqlite3.connect(str(db_path))
+    con.row_factory = sqlite3.Row
+    try:
+        result = {}
+        for table in ('tv_shows', 'scene_exceptions', 'search_templates', 'blacklist', 'whitelist'):
+            rows = [dict(row) for row in con.execute('SELECT * FROM ' + table)]
+            result[table] = sorted(rows, key=repr)
+        return result
+    finally:
+        con.close()
+
+
+def _memory_series_state(series):
+    templates = series._search_templates.templates if series._search_templates is not None else None
+    return {
+        'lang': series.lang,
+        'paused': series.paused,
+        'dirty': series.dirty,
+        'aliases': set(series._aliases),
+        'templates': list(templates) if templates is not None else None,
+        'blacklist': list(series.release_groups.blacklist),
+        'whitelist': list(series.release_groups.whitelist),
+        'fallback_groups': series.anime_release_group_fallback_groups,
+        'fallback_days': series.anime_release_group_fallback_days,
+        'exceptions': scene_exceptions.snapshot_scene_exceptions(series),
+        'exception_revision': scene_exceptions.exceptions_cache_revision,
+    }
+
+
+@pytest.mark.gen_test
+async def test_webui_combined_series_patch_commits_all_writes(
+        episode_patch_env, http_client, create_url, auth_headers, monkeypatch):
+    env = episode_patch_env
+    series = _prepare_webui_series(env)
+    name_cache_calls = []
+    monkeypatch.setattr('medusa.tv.series.build_name_cache', name_cache_calls.append)
+
+    response = await _patch_series(http_client, create_url, auth_headers, _webui_patch_payload())
+
+    assert response.code == 200
+    rows = _raw_series_rows(env['db_path'])
+    assert rows['tv_shows'][0]['lang'] == 'ja'
+    assert rows['tv_shows'][0]['paused'] == 1
+    assert any(row['title'] == 'NewAlias' for row in rows['scene_exceptions'])
+    assert any(row['title'] == 'CustomTitle' for row in rows['search_templates'])
+    assert any(row['keyword'] == 'NewBad' for row in rows['blacklist'])
+    assert series.lang == 'ja'
+    assert series.paused == 1
+    assert any(getattr(alias, 'title', None) == 'NewAlias' for alias in series._aliases)
+    assert any(template.title == 'CustomTitle' for template in series._search_templates.templates)
+    assert 'NewBad' in series.release_groups.blacklist
+    assert name_cache_calls == [series]
+    assert [event[0] for event in env['ws_events']] == ['showUpdated']
+
+
+@pytest.mark.gen_test
+async def test_webui_combined_series_patch_later_save_failure_rolls_back_everything(
+        episode_patch_env, http_client, create_url, auth_headers, monkeypatch):
+    env = episode_patch_env
+    series = _prepare_webui_series(env)
+    before_rows = _raw_series_rows(env['db_path'])
+    before_memory = _memory_series_state(series)
+    name_cache_calls = []
+    monkeypatch.setattr('medusa.tv.series.build_name_cache', name_cache_calls.append)
+    original_action = db.DBConnection.action
+    injected = []
+
+    def failing_action(connection, query, args=None, **kwargs):
+        if query.startswith('UPDATE [tv_shows]') and not injected:
+            injected.append(query)
+            raise sqlite3.OperationalError('injected later series save failure')
+        return original_action(connection, query, args, **kwargs)
+
+    monkeypatch.setattr(db.DBConnection, 'action', failing_action)
+    response = await _patch_series(http_client, create_url, auth_headers, _webui_patch_payload())
+
+    assert response.code == 500
+    assert injected
+    assert _raw_series_rows(env['db_path']) == before_rows
+    assert _memory_series_state(series) == before_memory
+    assert name_cache_calls == []
+    assert env['ws_events'] == []
+
+
+@pytest.mark.gen_test
+async def test_webui_combined_series_patch_template_failure_rolls_back_aliases_and_caches(
+        episode_patch_env, http_client, create_url, auth_headers, monkeypatch):
+    env = episode_patch_env
+    series = _prepare_webui_series(env)
+    before_rows = _raw_series_rows(env['db_path'])
+    before_memory = _memory_series_state(series)
+    name_cache_calls = []
+    monkeypatch.setattr('medusa.tv.series.build_name_cache', name_cache_calls.append)
+    original_execute = db.DBConnection._execute
+    injected = []
+
+    def failing_execute(connection, query, args=None, fetchall=False, fetchone=False):
+        if (query.startswith('UPDATE [search_templates]') and args
+                and 'CustomTitle' in args and not injected):
+            injected.append(query)
+            raise sqlite3.OperationalError('injected later template write failure')
+        return original_execute(connection, query, args, fetchall=fetchall, fetchone=fetchone)
+
+    monkeypatch.setattr(db.DBConnection, '_execute', failing_execute)
+    response = await _patch_series(http_client, create_url, auth_headers, _webui_patch_payload())
+
+    assert response.code == 500
+    assert injected
+    assert _raw_series_rows(env['db_path']) == before_rows
+    assert _memory_series_state(series) == before_memory
+    assert name_cache_calls == []
+    assert env['ws_events'] == []

@@ -16,12 +16,15 @@ from unittest.mock import Mock, patch
 from medusa import app as medusa_app
 from medusa import db
 from medusa.indexers.config import INDEXER_TVDBV2
+from medusa.search_templates import SearchTemplates
 from medusa.server.core import get_apiv2_handlers
 from medusa.tv import Series
 
 import pytest
 
 from six import iteritems
+
+from tests.series_schema import create_series_table
 
 import tornado.web
 
@@ -276,6 +279,92 @@ def test_update_release_policy_success_commits_everything(series):
                              'fallback_groups': ['Judas'], 'fallback_days': 5}
 
 
+def test_update_release_policy_preserves_clean_dirty_state(series):
+    """Publishing already-persisted fallback columns must not dirty a clean row."""
+    assert series.dirty is False
+    with patch('medusa.tv.series.short_group_names', side_effect=lambda groups: groups):
+        series.update_release_policy(fallback_groups=['Judas'], fallback_days=5)
+
+    assert series.anime_release_group_fallback_groups == ['Judas']
+    assert series.anime_release_group_fallback_days == 5
+    assert series.dirty is False
+
+
+def test_update_release_policy_preserves_existing_dirty_state(series):
+    """Publication must not clear unrelated unsaved changes."""
+    series.__dict__['_TV__dirty'] = True
+    with patch('medusa.tv.series.short_group_names', side_effect=lambda groups: groups):
+        series.update_release_policy(fallback_groups=['Judas'], fallback_days=5)
+
+    assert series.dirty is True
+
+
+@pytest.mark.gen_test
+async def test_api_mixed_patch_persists_normalized_fallback_policy(
+        series, release_db, http_client, create_url, auth_headers):
+    """A real combined save writes the same normalized policy as the model."""
+    release_db.action('DROP TABLE tv_shows')
+    create_series_table(release_db.connection)
+    release_db.action(
+        'CREATE TABLE imdb_info (imdb_info_id INTEGER PRIMARY KEY, indexer NUMERIC, '
+        'indexer_id INTEGER, imdb_id TEXT, title TEXT, year NUMERIC)')
+    release_db.action(
+        'INSERT INTO tv_shows (indexer, indexer_id, anime_release_group_fallback_groups, '
+        'anime_release_group_fallback_days) VALUES (?, ?, ?, ?)',
+        [INDEXER_TVDBV2, SERIES_ID, json.dumps(OLD_FALLBACK_GROUPS), OLD_FALLBACK_DAYS])
+    series.to_json = Mock(return_value={'id': {'slug': SLUG}})
+
+    response = await patch_series(http_client, create_url, auth_headers, series, {
+        'language': 'ja',
+        'config': {'release': {
+            'fallbackGroups': ['  Judas  '],
+            'fallbackDays': 7,
+        }}},
+    )
+
+    assert response.code == 200
+    assert read_policy()['fallback_groups'] == ['Judas']
+    assert read_policy()['fallback_days'] == 7
+    assert series.lang == 'ja'
+    assert series.anime_release_group_fallback_groups == ['Judas']
+    assert series.anime_release_group_fallback_days == 7
+    assert series.dirty is False
+
+
+@pytest.mark.gen_test
+async def test_api_property_setter_error_rolls_back_partial_alias_writes(
+        api_series, release_db, http_client, create_url, auth_headers):
+    """A real property setter error aborts the transaction after its INSERT."""
+    release_db.action(
+        'CREATE TABLE scene_exceptions '
+        '(exception_id INTEGER PRIMARY KEY, indexer INTEGER, series_id INTEGER, title TEXT, '
+        'season NUMERIC DEFAULT -1, custom NUMERIC DEFAULT 0)')
+    release_db.action(
+        'INSERT INTO scene_exceptions (indexer, series_id, title, season, custom) '
+        'VALUES (?, ?, ?, ?, ?)', [INDEXER_TVDBV2, SERIES_ID, 'Existing Alias', -1, 1])
+
+    def fail_after_partial_write(series_obj, exceptions):
+        db.DBConnection().action(
+            'INSERT INTO scene_exceptions (indexer, series_id, title, season, custom) '
+            'VALUES (?, ?, ?, ?, ?)',
+            [INDEXER_TVDBV2, SERIES_ID, 'Partial Alias', -1, 1])
+        raise AttributeError('property setter failed after partial work')
+
+    with patch('medusa.tv.series.update_scene_exceptions', side_effect=fail_after_partial_write):
+        response = await patch_series(http_client, create_url, auth_headers, api_series, {
+            'config': {'aliases': [{
+                'title': 'Replacement Alias', 'season': -1, 'custom': 1,
+            }]},
+        })
+
+    assert response.code == 500
+    assert api_series.save_to_db.mock_calls == []
+    assert api_series._aliases == set()
+    assert release_db.select(
+        'SELECT title FROM scene_exceptions WHERE series_id = ?', [SERIES_ID]
+    ) == [{'title': 'Existing Alias'}]
+
+
 def test_update_release_policy_name_resolution_failure_writes_nothing(series, arm_db_failure):
     """If short_group_names blows up, nothing must even reach the database."""
     # Any real write to the whitelist table would raise through the injection.
@@ -465,3 +554,54 @@ async def test_api_mixed_payload_success_updates_both_release_and_series_fields(
         'fallback_groups': list(OLD_FALLBACK_GROUPS),
         'fallback_days': 5,
     }
+
+
+@pytest.mark.gen_test
+async def test_api_alias_template_later_save_failure_rolls_back_all_state(
+        api_series, release_db, http_client, create_url, auth_headers):
+    """A later save failure rolls back alias/template rows and both memory lists."""
+    release_db.action(
+        'CREATE TABLE scene_exceptions '
+        '(exception_id INTEGER PRIMARY KEY, indexer INTEGER, series_id INTEGER, title TEXT, '
+        'season NUMERIC DEFAULT -1, custom NUMERIC DEFAULT 0)'
+    )
+    release_db.action(
+        'CREATE TABLE search_templates ('
+        'search_template_id INTEGER PRIMARY KEY AUTOINCREMENT, template TEXT, title TEXT, '
+        'indexer INTEGER, series_id INTEGER, season INTEGER, enabled INTEGER DEFAULT 1, '
+        '`default` INTEGER DEFAULT 1, season_search INTEGER DEFAULT 0)'
+    )
+    release_db.action(
+        'INSERT INTO scene_exceptions (indexer, series_id, title, season, custom) '
+        'VALUES (?, ?, ?, ?, ?)', [INDEXER_TVDBV2, SERIES_ID, 'Existing Alias', -1, 1])
+    release_db.action(
+        'INSERT INTO search_templates '
+        '(template, title, indexer, series_id, season, enabled, `default`, season_search) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        ['%SN Old', 'Existing Alias', INDEXER_TVDBV2, SERIES_ID, -1, 1, 0, 0])
+
+    api_series._aliases = set()
+    api_series._search_templates = SearchTemplates(api_series)
+    api_series._search_templates.read_from_db()
+    old_templates = list(api_series._search_templates.templates)
+    api_series.save_to_db.side_effect = sqlite3.OperationalError('later save failed')
+
+    response = await patch_series(http_client, create_url, auth_headers, api_series, {
+        'config': {
+            'aliases': [{'title': 'Replacement Alias', 'season': -1, 'custom': 1}],
+            'searchTemplates': [{
+                'template': '%SN New', 'title': 'New Custom', 'season': -1,
+                'enabled': 1, 'default': 0, 'seasonSearch': 0,
+            }],
+        },
+    })
+
+    assert response.code == 500
+    assert api_series._aliases == set()
+    assert api_series._search_templates.templates == old_templates
+    assert release_db.select(
+        'SELECT title FROM scene_exceptions WHERE series_id = ?', [SERIES_ID]
+    ) == [{'title': 'Existing Alias'}]
+    assert release_db.select(
+        'SELECT title FROM search_templates WHERE series_id = ?', [SERIES_ID]
+    ) == [{'title': 'Existing Alias'}]

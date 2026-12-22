@@ -37,6 +37,7 @@ from medusa.tv.episode import (
     AirByDateNumber,
     EpisodeNumber,
     RelativeNumber,
+    _get_episode_with_optional_db_only,
 )
 from medusa.tv.series import Series, SeriesIdentifier
 
@@ -178,16 +179,8 @@ def _find_existing_episode(series, episode_number):
     return series.get_episode(season=season, episode=episode)
 
 
-def _load_persisted_episode_state(series, episode):
-    """Return persisted write fields and alternate selectors for one episode row."""
-    rows = db.DBConnection().select(
-        'SELECT status, quality, watched, absolute_number, airdate FROM tv_episodes '
-        'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?',
-        [series.indexer, series.series_id, episode.season, episode.episode]
-    )
-    if len(rows) != 1:
-        return None
-    row = rows[0]
+def _persisted_state_from_row(row):
+    """Build the authoritative patch state from one SQLite episode row."""
     return {
         'status': INVALID if row['status'] is None else int(row['status']),
         'quality': Quality.NA if row['quality'] is None else int(row['quality']),
@@ -197,6 +190,72 @@ def _load_persisted_episode_state(series, episode):
         # Use the original SQLite values for compare-and-swap, not model defaults.
         '_raw': [row[field] for field in ('status', 'quality', 'watched', 'absolute_number', 'airdate')],
     }
+
+
+def _load_persisted_episode_state(series, episode):
+    """Return persisted write fields and alternate selectors for one episode row."""
+    rows = db.DBConnection().select(
+        'SELECT status, quality, watched, absolute_number, airdate FROM tv_episodes '
+        'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?',
+        [series.indexer, series.series_id, episode.season, episode.episode]
+    )
+    if len(rows) != 1:
+        return None
+    return _persisted_state_from_row(rows[0])
+
+
+def _find_existing_episode_with_state(series, episode_number):
+    """Resolve one batch selector and its persisted state with one SQL read."""
+    identity_count = (
+        'SELECT COUNT(*) FROM tv_episodes AS duplicate '
+        'WHERE duplicate.indexer = tv_episodes.indexer '
+        'AND duplicate.showid = tv_episodes.showid '
+        'AND duplicate.season = tv_episodes.season '
+        'AND duplicate.episode = tv_episodes.episode'
+    )
+    fields = 'season, episode, status, quality, watched, absolute_number, airdate, ({0}) AS identity_count'.format(
+        identity_count
+    )
+    if isinstance(episode_number, RelativeNumber):
+        query = (
+            'SELECT {fields} FROM tv_episodes '
+            'WHERE indexer = ? AND showid = ? AND season = ? AND episode = ?'
+        ).format(fields=fields)
+        args = [series.indexer, series.series_id, episode_number.season, episode_number.episode]
+    elif isinstance(episode_number, AbsoluteNumber):
+        if not series.is_anime or episode_number.episode <= 0:
+            return None, None
+        query = (
+            'SELECT {fields} FROM tv_episodes '
+            'WHERE indexer = ? AND showid = ? AND absolute_number = ?'
+        ).format(fields=fields)
+        args = [series.indexer, series.series_id, episode_number.episode]
+    elif isinstance(episode_number, AirByDateNumber):
+        if episode_number.air_date.toordinal() == 1:
+            return None, None
+        query = (
+            'SELECT {fields} FROM tv_episodes '
+            'WHERE indexer = ? AND showid = ? AND airdate = ?'
+        ).format(fields=fields)
+        args = [series.indexer, series.series_id, episode_number.air_date.toordinal()]
+    else:
+        return None, None
+
+    rows = db.DBConnection().select(query, args)
+    if len(rows) != 1 or int(rows[0]['identity_count']) != 1:
+        return None, None
+    row = rows[0]
+    season, episode = int(row['season']), int(row['episode'])
+    persisted_state = _persisted_state_from_row(row)
+    cached = series.episodes.get(season, {}).get(episode)
+    if cached is not None:
+        return cached, persisted_state
+    resolved = _get_episode_with_optional_db_only(
+        series, True, season=season, episode=episode
+    )
+    if not resolved:
+        return None, None
+    return resolved, persisted_state
 
 
 def _persist_episode_patch(series, episode, persisted_state, accepted, selector):
@@ -390,13 +449,8 @@ class EpisodeHandler(BaseRequestHandler):
                 statuses[slug] = {'status': 400, 'accepted': {}, 'rejected': rejected_data}
                 continue
 
-            episode = _find_existing_episode(series, episode_number)
-            if not episode:
-                statuses[slug] = {'status': 404, 'accepted': {}, 'rejected': rejected_data}
-                continue
-
-            persisted_state = _load_persisted_episode_state(series, episode)
-            if persisted_state is None:
+            episode, persisted_state = _find_existing_episode_with_state(series, episode_number)
+            if not episode or persisted_state is None:
                 statuses[slug] = {'status': 404, 'accepted': {}, 'rejected': rejected_data}
                 continue
 

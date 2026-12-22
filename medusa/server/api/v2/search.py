@@ -2,10 +2,12 @@
 """Request handler for searches."""
 from __future__ import unicode_literals
 
+import re
 from collections import defaultdict
 
 from medusa import app, db, ws
 from medusa.common import WANTED
+from medusa.helper.exceptions import EpisodeNotFoundException, MultipleEpisodesInDatabaseException
 from medusa.search.manual import collect_episodes_from_search_thread
 from medusa.search.queue import (
     BacklogQueueItem,
@@ -97,7 +99,25 @@ class SearchHandler(BaseRequestHandler):
             episode_numbers.append(number)
 
         show_slug = data.get('showSlug')
-        seasons = data.get('season') or ()
+        season_slugs = data.get('season', [])
+        if not isinstance(season_slugs, list):
+            return self._bad_request('The season field must be a list of full season identifiers')
+        seasons = []
+        seen_seasons = set()
+        for index, slug in enumerate(season_slugs):
+            if not isinstance(slug, str) or not re.fullmatch(r's\d{1,4}', slug, re.IGNORECASE):
+                return self._bad_request(
+                    'Invalid season[{0}]: expected a full season identifier such as s01'.format(index)
+                )
+            number = EpisodeNumber.from_slug(slug + 'e01', strict=True)
+            if number is None or getattr(number, 'season', None) is None:
+                return self._bad_request(
+                    'Invalid season[{0}]: expected a full season identifier such as s01'.format(index)
+                )
+            season = number.season
+            if season not in seen_seasons:
+                seen_seasons.add(season)
+                seasons.append(slug)
         if identifier == 'backlog':
             return self._search_backlog(show_slug, episode_numbers, seasons, data.get('options'))
         if identifier == 'failed':
@@ -139,18 +159,25 @@ class SearchHandler(BaseRequestHandler):
             app.backlog_search_scheduler.action.search_backlog([series])
             return self._accepted('Backlog search for {0} started'.format(show_slug))
 
-        episode_segments = self._get_episode_segments(series, episode_numbers)
+        unresolved = []
+        episode_segments = self._get_episode_segments(series, episode_numbers, unresolved=unresolved)
+        seen_episodes = SearchHandler._segment_episode_keys(episode_segments)
 
         # Backlog searches need every episode in a requested season to choose between individual releases and packs.
         for season_slug in seasons:
             season = int(season_slug[1:])
             for episode in series.get_all_episodes(season):
-                if episode not in episode_segments[season]:
-                    episode_segments[season].append(episode)
+                key = SearchHandler._episode_key(episode)
+                if key not in seen_episodes:
+                    episode_segments.setdefault(season, []).append(episode)
+                    seen_episodes.add(key)
 
+        admission = self._new_admission(unresolved)
         if not episode_segments:
-            return self._not_found('Could not find any episode for show {show}. Did you provide the correct format?'
-                                   .format(show=series.name))
+            return self._search_not_found(
+                'Could not find any episode for show {show}. Did you provide the correct format?'
+                .format(show=series.name), admission
+            )
 
         main_db_con = db.DBConnection()
         for segment in itervalues(episode_segments):
@@ -169,9 +196,10 @@ class SearchHandler(BaseRequestHandler):
                         ws.Message('episodeUpdated', episode_data).push()
 
             cur_backlog_queue_item = BacklogQueueItem(series, segment)
-            app.forced_search_queue_scheduler.action.add_item(cur_backlog_queue_item)
+            outcome = app.forced_search_queue_scheduler.action.add_item(cur_backlog_queue_item)
+            self._record_admission(admission, cur_backlog_queue_item, outcome)
 
-        return self._accepted('Backlog search for {0} started'.format(show_slug))
+        return self._search_accepted('Backlog search for {0} started'.format(show_slug), admission)
 
     def _search_daily(self):
         """Queue a daily search.
@@ -219,16 +247,21 @@ class SearchHandler(BaseRequestHandler):
         if not series:
             return self._not_found('Series not found')
 
-        season_segments = self._get_episode_segments(series, episode_numbers)
+        unresolved = []
+        season_segments = self._get_episode_segments(series, episode_numbers, unresolved=unresolved)
+        admission = self._new_admission(unresolved)
         if not season_segments:
-            return self._not_found('Could not find any episode for show {show}. Did you provide the correct format?'
-                                   .format(show=series.name))
+            return self._search_not_found(
+                'Could not find any episode for show {show}. Did you provide the correct format?'
+                .format(show=series.name), admission
+            )
 
         for segment in itervalues(season_segments):
             cur_failed_queue_item = FailedQueueItem(series, segment)
-            app.forced_search_queue_scheduler.action.add_item(cur_failed_queue_item)
+            outcome = app.forced_search_queue_scheduler.action.add_item(cur_failed_queue_item)
+            self._record_admission(admission, cur_failed_queue_item, outcome)
 
-        return self._accepted('Failed search for {0} started'.format(show_slug))
+        return self._search_accepted('Failed search for {0} started'.format(show_slug), admission)
 
     def _search_manual(self, show_slug, episode_numbers, seasons):
         """Queue a manual search for the selected episodes or seasons."""
@@ -246,40 +279,152 @@ class SearchHandler(BaseRequestHandler):
         if not series:
             return self._not_found('Series not found')
 
-        episode_segments = self._get_episode_segments(series, episode_numbers)
-        season_segments = self._get_season_segments(series, seasons)
+        unresolved = []
+        episode_segments = self._get_episode_segments(series, episode_numbers, unresolved=unresolved)
+        season_segments = self._get_season_segments(series, seasons, unresolved=unresolved)
+        admission = self._new_admission(unresolved)
 
         for segments in ({'segment': episode_segments, 'manual_search_type': 'episode'},
                          {'segment': season_segments, 'manual_search_type': 'season'}):
             for segment in itervalues(segments['segment']):
-                cur_manual_search_queue_item = ManualSearchQueueItem(series, segment, manual_search_type=segments['manual_search_type'])
-                app.forced_search_queue_scheduler.action.add_item(cur_manual_search_queue_item)
+                cur_manual_search_queue_item = ManualSearchQueueItem(
+                    series, segment, manual_search_type=segments['manual_search_type']
+                )
+                outcome = app.forced_search_queue_scheduler.action.add_item(cur_manual_search_queue_item)
+                self._record_admission(admission, cur_manual_search_queue_item, outcome)
 
         if not episode_segments and not season_segments:
-            return self._not_found('Could not find any episode for show {show}. Did you provide the correct format?'
-                                   .format(show=series.name))
+            return self._search_not_found(
+                'Could not find any episode for show {show}. Did you provide the correct format?'
+                .format(show=series.name), admission
+            )
 
-        return self._accepted('Manual search for {0} started'.format(show_slug))
+        return self._search_accepted('Manual search for {0} started'.format(show_slug), admission)
 
     @staticmethod
-    def _get_episode_segments(series, episode_numbers):
-        """Group selected library episodes by season."""
+    def _episode_key(episode):
+        """Return a stable identity without invoking Episode.__eq__."""
+        return getattr(episode, 'season', None), getattr(episode, 'episode', None)
+
+    @classmethod
+    def _segment_episode_keys(cls, segments):
+        """Return all resolved episode identities in a segment mapping."""
+        return {
+            cls._episode_key(episode)
+            for segment in itervalues(segments) for episode in segment
+        }
+
+    @staticmethod
+    def _get_episode_segments(series, episode_numbers, unresolved=None):
+        """Group unique library episodes by season in selector order."""
         episode_segments = defaultdict(list)
+        seen_selectors = set()
+        seen_episodes = set()
         for number in episode_numbers:
-            episode = Episode.find_by_series_and_episode(series, number)
+            if number in seen_selectors:
+                continue
+            seen_selectors.add(number)
+            reason = 'not_found'
+            try:
+                episode = Episode.find_by_series_and_episode(series, number, db_only=True)
+            except MultipleEpisodesInDatabaseException:
+                episode = None
+                reason = 'ambiguous'
+            except EpisodeNotFoundException:
+                episode = None
             if episode:
-                episode_segments[episode.season].append(episode)
+                key = SearchHandler._episode_key(episode)
+                if key not in seen_episodes:
+                    episode_segments[episode.season].append(episode)
+                    seen_episodes.add(key)
+            elif unresolved is not None:
+                unresolved.append({'selector': str(number), 'reason': reason})
         return episode_segments
 
     @staticmethod
-    def _get_season_segments(series, seasons):
-        """Group the representative episodes used for season-pack searches."""
+    def _get_season_segments(series, seasons, unresolved=None):
+        """Group unique representative episodes used for season-pack searches."""
         season_segments = defaultdict(list)
+        seen_seasons = set()
+        seen_episodes = set()
         for season_slug in seasons:
-            episode_number = EpisodeNumber.from_slug('{0}e01'.format(season_slug))
-            if not episode_number:
+            if not isinstance(season_slug, str) or not re.fullmatch(
+                    r's\d{1,4}', season_slug, re.IGNORECASE):
+                if unresolved is not None:
+                    unresolved.append({'selector': season_slug, 'reason': 'invalid'})
                 continue
-            episode = Episode.find_by_series_and_episode(series, episode_number)
+            number = EpisodeNumber.from_slug(season_slug + 'e01', strict=True)
+            season = getattr(number, 'season', None)
+            if number is None or season is None or season in seen_seasons:
+                continue
+            seen_seasons.add(season)
+            reason = 'not_found'
+            try:
+                episode = Episode.find_by_series_and_episode(series, number, db_only=True)
+            except MultipleEpisodesInDatabaseException:
+                episode = None
+                reason = 'ambiguous'
+            except EpisodeNotFoundException:
+                episode = None
             if episode:
-                season_segments[episode.season].append(episode)
+                key = SearchHandler._episode_key(episode)
+                if key not in seen_episodes:
+                    season_segments[episode.season].append(episode)
+                    seen_episodes.add(key)
+            elif unresolved is not None:
+                unresolved.append({'selector': season_slug, 'reason': reason})
         return season_segments
+
+    @staticmethod
+    def _new_admission(unresolved=None):
+        return {
+            'queued': [],
+            'already_queued': [],
+            'rejected': [],
+            'unresolved': list(unresolved or []),
+        }
+
+    @staticmethod
+    def _admission_item(item):
+        segment = getattr(item, 'segment', [])
+        episodes = segment if isinstance(segment, (list, tuple, set)) else [segment]
+        identifiers = []
+        for episode in episodes:
+            identifier = getattr(episode, 'identifier', None)
+            if isinstance(identifier, str):
+                identifiers.append(identifier)
+            else:
+                season = getattr(episode, 'season', None)
+                number = getattr(episode, 'episode', None)
+                if isinstance(season, int) and isinstance(number, int):
+                    identifiers.append('s{0:02d}e{1:02d}'.format(season, number))
+                else:
+                    identifiers.append(str(episode))
+        return {
+            'kind': item.__class__.__name__,
+            'mode': getattr(item, 'manual_search_type', None),
+            'episodes': identifiers,
+        }
+
+    @classmethod
+    def _record_admission(cls, admission, item, outcome):
+        bucket = 'already_queued' if outcome == 'already_queued' else (
+            'queued' if outcome == 'queued' else 'rejected'
+        )
+        admission[bucket].append(cls._admission_item(item))
+
+    def _search_admission_requested(self):
+        value = self.get_argument('admission', default=False)
+        return value is True or (
+            isinstance(value, str) and value.lower() in ('1', 'true', 'yes', 'on')
+        )
+
+    def _search_accepted(self, message, admission):
+        if self._search_admission_requested():
+            return self._accepted({'message': message, 'admission': admission})
+        return self._accepted(message)
+
+    def _search_not_found(self, error, admission):
+        if self._search_admission_requested():
+            return self.api_response(404, data={'message': error, 'admission': admission})
+        return self._not_found(error)

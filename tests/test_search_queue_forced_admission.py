@@ -85,8 +85,8 @@ def test_identical_manual_searches_are_joined(queue, series, episode_factory):
     reversed_repeat = ManualSearchQueueItem(
         series, episode_factory(series, 1, [2, 1]), manual_search_type='episode')
 
-    queue.add_item(first)
-    queue.add_item(reversed_repeat)
+    assert queue.add_item(first) == 'queued'
+    assert queue.add_item(reversed_repeat) == 'already_queued'
 
     assert queue.queue == [first]
     assert reversed_repeat.added is None
@@ -177,11 +177,13 @@ def test_concurrent_identical_admissions_queue_a_single_item(series, episode_fac
 
     def submit(item):
         barrier.wait(timeout=5)
-        racing_queue.add_item(item)
+        return racing_queue.add_item(item)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        list(pool.map(submit, items))
+        outcomes = list(pool.map(submit, items))
 
+    assert outcomes.count('queued') == 1
+    assert outcomes.count('already_queued') == workers - 1
     assert len(racing_queue.queue) == 1
     assert racing_queue.queue[0] is items[0] or racing_queue.queue[0] in items
 

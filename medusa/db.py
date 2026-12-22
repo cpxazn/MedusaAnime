@@ -27,6 +27,8 @@ import time
 import warnings
 from builtins import object
 from builtins import str
+from contextlib import contextmanager
+from itertools import count
 
 from medusa import app, logger
 from medusa.helper.exceptions import ex
@@ -36,6 +38,40 @@ from six import itervalues, text_type
 
 db_cons = {}
 db_locks = {}
+_SAVEPOINT_COUNTER = count()
+_transaction_state = threading.local()
+
+
+def _transaction_frames(filename):
+    """Return the current thread's nested transaction frames for one database."""
+    frames = getattr(_transaction_state, 'frames', None)
+    if frames is None:
+        frames = _transaction_state.frames = {}
+    return frames.setdefault(filename, [])
+
+
+def _transaction_depth(filename):
+    """Return whether the current thread has an open transaction for a DB."""
+    return len(_transaction_frames(filename))
+
+
+def _current_transaction_frame(filename):
+    frames = _transaction_frames(filename)
+    return frames[-1] if frames else None
+
+
+def _transaction_callbacks(filename):
+    frame = _current_transaction_frame(filename)
+    if frame is None:
+        raise RuntimeError('Checked writes require an active transaction.')
+    return frame['checked']
+
+
+def _transaction_post_commit_callbacks(filename):
+    frame = _current_transaction_frame(filename)
+    if frame is None:
+        raise RuntimeError('Post-commit callbacks require an active transaction.')
+    return frame['post']
 
 
 class StaleRecordError(Exception):
@@ -59,7 +95,7 @@ class DBConnection(object):
 
         try:
             if self.filename not in db_cons or not db_cons[self.filename]:
-                db_locks[self.filename] = threading.Lock()
+                db_locks[self.filename] = threading.RLock()
 
                 self.connection = sqlite3.connect(self.path, 20, check_same_thread=False)
                 self.connection.text_factory = DBConnection._unicode_text_factory
@@ -204,10 +240,25 @@ class DBConnection(object):
         """
         return self.check_db_major_version(), self.check_db_minor_version()
 
+    def _new_savepoint(self):
+        return 'medusa_sp_{0}'.format(next(_SAVEPOINT_COUNTER))
+
+    def _rollback_savepoint(self, savepoint):
+        """Roll back one attempt without rolling back its outer transaction."""
+        if savepoint is None:
+            return True
+        try:
+            self.connection.execute('ROLLBACK TO SAVEPOINT ' + savepoint)
+            self.connection.execute('RELEASE SAVEPOINT ' + savepoint)
+            return True
+        except sqlite3.Error as error:
+            logger.log('Unable to roll back savepoint {0}: {1}'.format(savepoint, error), logger.ERROR)
+            return False
+
     def mass_action(self, querylist=None, logTransaction=False, fetchall=False, expected_rowcount=None,
                     transaction_check=None):
         """
-        Execute multiple queries
+        Execute multiple queries.
 
         :param querylist: list of queries
         :param logTransaction: Boolean to wrap all in one transaction
@@ -220,7 +271,6 @@ class DBConnection(object):
         if expected_rowcount is not None and fetchall:
             raise ValueError('Affected row checks require write queries without fetchall.')
 
-        # Remove Falsey types
         querylist = [q for q in querylist or [] if q]
         checked = [(i, q) for i, q in enumerate(querylist) if isinstance(q, CheckedWrite)]
         if checked and fetchall:
@@ -231,9 +281,14 @@ class DBConnection(object):
 
         with db_locks[self.filename]:
             self._set_row_factory()
+            frame = _current_transaction_frame(self.filename)
             if transaction_check is not None and self.connection.in_transaction:
                 raise StaleRecordError('A checked batch requires its own transaction.')
+
             while attempt < 5:
+                savepoint = self._new_savepoint() if frame is not None else None
+                if savepoint:
+                    self.connection.execute('SAVEPOINT ' + savepoint)
                 try:
                     if transaction_check is not None:
                         self.connection.execute('BEGIN IMMEDIATE')
@@ -253,49 +308,68 @@ class DBConnection(object):
                             raise StaleRecordError('A record changed while preparing a conditional batch write.')
                     if transaction_check is not None:
                         transaction_check(self.connection, True)
-                    self.connection.commit()
+                    if frame is None:
+                        self.connection.commit()
+                    if savepoint:
+                        self.connection.execute('RELEASE SAVEPOINT ' + savepoint)
+                        savepoint = None
                     logger.log(u'Transaction with ' + str(len(sql_results)) + u' queries executed', logger.DEBUG)
-
-                    # finished
                     break
                 except StaleRecordError:
-                    self._try_rollback()
+                    if savepoint is not None:
+                        self._rollback_savepoint(savepoint)
+                    elif frame is None:
+                        self._try_rollback(force=True)
                     raise
-                except sqlite3.OperationalError as e:
+                except sqlite3.OperationalError as error:
                     sql_results = []
-                    self._try_rollback()
-                    if 'unable to open database file' in e.args[0] or 'database is locked' in e.args[0]:
-                        logger.log(u'DB error: ' + ex(e), logger.WARNING)
+                    if savepoint is not None:
+                        if not self._rollback_savepoint(savepoint):
+                            raise
+                    elif frame is None:
+                        self._try_rollback(force=checked is not None or transaction_check is not None)
+                    retryable = 'unable to open database file' in error.args[0] or 'database is locked' in error.args[0]
+                    if retryable:
+                        logger.log(u'DB error: ' + ex(error), logger.WARNING)
                         attempt += 1
                         if attempt >= 5:
                             raise
                         time.sleep(1)
                     else:
-                        logger.log(u'DB error: ' + ex(e), logger.ERROR)
+                        logger.log(u'DB error: ' + ex(error), logger.ERROR)
                         raise
-                except sqlite3.DatabaseError as e:
+                except sqlite3.DatabaseError as error:
                     sql_results = []
-                    self._try_rollback()
-                    logger.log(u'Fatal error executing query: ' + ex(e), logger.ERROR)
+                    if savepoint is not None:
+                        self._rollback_savepoint(savepoint)
+                    elif frame is None:
+                        self._try_rollback(force=checked is not None or transaction_check is not None)
+                    logger.log(u'Fatal error executing query: ' + ex(error), logger.ERROR)
                     raise
-
                 except BaseException:
-                    if transaction_check is not None or checked:
-                        self._try_rollback()
+                    if savepoint is not None:
+                        self._rollback_savepoint(savepoint)
+                    elif frame is None and (transaction_check is not None or checked):
+                        self._try_rollback(force=True)
                     raise
 
-            # Never acknowledge a staged or rolled-back write, including busy retries.
-            for index, query in checked:
-                try:
-                    query.committed(sql_results[index].lastrowid)
-                except Exception as error:
-                    # The transaction is durable. Reporting a write failure now could
-                    # cause a caller to roll back files corresponding to committed rows.
-                    logger.log('Committed write cache sync failed: ' + ex(error), logger.ERROR)
+            # Acknowledge only durable writes. Nested frames carry these
+            # callbacks to their parent until the outermost commit succeeds.
+            if frame is not None:
+                for index, query in checked:
+                    _transaction_callbacks(self.filename).append(
+                        (query.committed, sql_results[index].lastrowid)
+                    )
+            else:
+                for index, query in checked:
+                    try:
+                        query.committed(sql_results[index].lastrowid)
+                    except Exception as error:
+                        logger.log('Committed write cache sync failed: ' + ex(error), logger.ERROR)
             return sql_results
 
-    def _try_rollback(self):
-        if not self.connection:
+    def _try_rollback(self, force=False):
+        if not self.connection or (not force and _transaction_depth(self.filename)):
             return
         try:
             self.connection.rollback()
@@ -305,6 +379,112 @@ class DBConnection(object):
                 logger.log('Rollback not needed, skipping', logger.DEBUG)
             else:
                 logger.log('Failed to perform rollback: {error!r}'.format(error=error), logger.ERROR)
+
+    def _begin_outer_transaction(self):
+        """Begin a write transaction, retrying only before any SQL was issued."""
+        attempt = 0
+        while True:
+            try:
+                self.connection.execute('BEGIN IMMEDIATE')
+                return
+            except sqlite3.OperationalError as error:
+                retryable = 'unable to open database file' in error.args[0] or 'database is locked' in error.args[0]
+                if not retryable or attempt >= 4:
+                    raise
+                attempt += 1
+                time.sleep(1)
+
+    def _commit_outer_transaction(self):
+        """Retry a busy commit without replaying any statements in the transaction."""
+        attempt = 0
+        while True:
+            try:
+                self.connection.commit()
+                return
+            except sqlite3.OperationalError as error:
+                if 'database is locked' not in error.args[0] or attempt >= 4:
+                    self._try_rollback(force=True)
+                    raise
+                attempt += 1
+                time.sleep(1)
+            except BaseException:
+                self._try_rollback(force=True)
+                raise
+
+    @contextmanager
+    def transaction(self):
+        """Group writes atomically; nested scopes use savepoints."""
+        pending_checked = []
+        pending_post = []
+        run_callbacks = False
+
+        with db_locks[self.filename]:
+            frames = _transaction_frames(self.filename)
+            parent = frames[-1] if frames else None
+            if parent is not None:
+                frame = {'savepoint': self._new_savepoint(), 'checked': [], 'post': []}
+                self.connection.execute('SAVEPOINT ' + frame['savepoint'])
+                frames.append(frame)
+                try:
+                    yield
+                except BaseException:
+                    frames.pop()
+                    self._rollback_savepoint(frame['savepoint'])
+                    raise
+                else:
+                    try:
+                        self.connection.execute('RELEASE SAVEPOINT ' + frame['savepoint'])
+                    except BaseException:
+                        frames.pop()
+                        self._rollback_savepoint(frame['savepoint'])
+                        raise
+                    frames.pop()
+                    parent['checked'].extend(frame['checked'])
+                    parent['post'].extend(frame['post'])
+                return
+
+            self._begin_outer_transaction()
+            frame = {'savepoint': None, 'checked': [], 'post': []}
+            frames.append(frame)
+            try:
+                yield
+            except BaseException:
+                frames.pop()
+                self._try_rollback(force=True)
+                raise
+            else:
+                try:
+                    self._commit_outer_transaction()
+                except BaseException:
+                    frames.pop()
+                    self._try_rollback(force=True)
+                    raise
+                else:
+                    frames.pop()
+                    pending_checked = frame['checked']
+                    pending_post = frame['post']
+                    run_callbacks = True
+
+        # The DB lock and transaction state are both clear here. Callbacks may
+        # re-enter the wrapper, write another DB, or refresh a cache lock.
+        if run_callbacks:
+            for callback, lastrowid in pending_checked:
+                try:
+                    callback(lastrowid)
+                except Exception as error:
+                    logger.log('Failed checked-write callback: {0!r}'.format(error), logger.ERROR)
+            for callback, args, kwargs in pending_post:
+                try:
+                    callback(*args, **kwargs)
+                except Exception as error:
+                    logger.log('Failed post-commit callback: {0!r}'.format(error), logger.ERROR)
+
+    def after_commit(self, callback, *args, **kwargs):
+        """Run a side effect immediately, or after the outer transaction commits."""
+        if _transaction_depth(self.filename):
+            _transaction_post_commit_callbacks(self.filename).append((callback, args, kwargs))
+        else:
+            callback(*args, **kwargs)
 
     def action(self, query, args=None, fetchall=False, fetchone=False):
         """
@@ -324,7 +504,11 @@ class DBConnection(object):
 
         with db_locks[self.filename]:
             self._set_row_factory()
+            frame = _current_transaction_frame(self.filename)
             while attempt < 5:
+                savepoint = self._new_savepoint() if frame is not None else None
+                if savepoint:
+                    self.connection.execute('SAVEPOINT ' + savepoint)
                 try:
                     if args is None:
                         logger.log(self.filename + ': ' + query, logger.DB)
@@ -332,27 +516,41 @@ class DBConnection(object):
                         logger.log(self.filename + ': ' + query + ' with args ' + str(args), logger.DB)
 
                     sql_results = self._execute(query, args, fetchall=fetchall, fetchone=fetchone)
-                    self.connection.commit()
-
-                    # get out of the connection attempt loop since we were successful
+                    if savepoint:
+                        self.connection.execute('RELEASE SAVEPOINT ' + savepoint)
+                        savepoint = None
+                    if frame is None:
+                        self.connection.commit()
                     break
-                except sqlite3.OperationalError as e:
-                    self._try_rollback()
-                    if 'unable to open database file' in e.args[0] or 'database is locked' in e.args[0]:
-                        logger.log(u'DB error: ' + ex(e), logger.WARNING)
+                except sqlite3.OperationalError as error:
+                    sql_results = None
+                    if savepoint is not None:
+                        if not self._rollback_savepoint(savepoint):
+                            raise
+                    elif frame is None:
+                        self._try_rollback()
+                    retryable = 'unable to open database file' in error.args[0] or 'database is locked' in error.args[0]
+                    if retryable:
+                        logger.log(u'DB error: ' + ex(error), logger.WARNING)
                         attempt += 1
                         if attempt >= 5:
                             raise
                         time.sleep(1)
                     else:
-                        logger.log(u'DB error: ' + ex(e), logger.ERROR)
+                        logger.log(u'DB error: ' + ex(error), logger.ERROR)
                         raise
-                except sqlite3.DatabaseError as e:
-                    self._try_rollback()
-                    logger.log(u'Fatal error executing query: ' + ex(e), logger.ERROR)
+                except sqlite3.DatabaseError as error:
+                    sql_results = None
+                    if savepoint is not None:
+                        self._rollback_savepoint(savepoint)
+                    elif frame is None:
+                        self._try_rollback()
+                    logger.log(u'Fatal error executing query: ' + ex(error), logger.ERROR)
                     raise
-
-            # time.sleep(0.02)
+                except BaseException:
+                    if savepoint is not None:
+                        self._rollback_savepoint(savepoint)
+                    raise
 
             return sql_results
 

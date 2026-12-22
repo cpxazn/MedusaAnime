@@ -58,6 +58,7 @@ from medusa.helper.exceptions import (
     CantRemoveShowException,
     EpisodeDeletedException,
     EpisodeNotFoundException,
+    MultipleEpisodesInDatabaseException,
     MultipleShowObjectsException,
     ShowDirectoryNotFoundException,
     ShowNotFoundException,
@@ -715,6 +716,12 @@ class Series(TV):
 
         return set(chain(*itervalues(get_all_scene_exceptions(self))))
 
+    def _publish_alias_state(self, aliases, template_manager, templates):
+        """Publish aliases and generated templates after the DB commit."""
+        self._aliases = set(aliases)
+        self._search_templates = template_manager
+        template_manager.templates = list(templates)
+
     @aliases.setter
     def aliases(self, exceptions):
         """
@@ -722,12 +729,18 @@ class Series(TV):
 
         :param exceptions: Array of dictionaries.
         """
-        update_scene_exceptions(self, exceptions)
-        self._aliases = set(chain(*itervalues(get_all_scene_exceptions(self))))
+        normalized = update_scene_exceptions(self, exceptions)
+        template_manager = self._search_templates
+        if template_manager is None:
+            template_manager = SearchTemplates(self)
 
-        # If we added or removed aliases, we need to make sure these are reflected in the search templates.
-        self._search_templates.templates = self._search_templates.generate()
-        build_name_cache(self)
+        # Generate from the staged aliases, not the pre-transaction cache.
+        # read_from_db(publish=False) leaves the live template list untouched.
+        templates = template_manager.generate(aliases=normalized, publish=False)
+        main_db_con = db.DBConnection()
+        main_db_con.after_commit(self._publish_alias_state, normalized, template_manager, templates)
+        # Name-cache rebuilding can fetch external exceptions and write cache.db.
+        main_db_con.after_commit(build_name_cache, self)
 
     @property
     def aliases_to_json(self):
@@ -848,6 +861,16 @@ class Series(TV):
             validated['fallback_days'] = int(fallback_days)
         return validated
 
+    def _publish_release_policy(self, validated):
+        """Publish fallback policy memory after the surrounding DB commit."""
+        was_dirty = self.dirty
+        if 'fallback_groups' in validated:
+            self.anime_release_group_fallback_groups = list(validated['fallback_groups'])
+        if 'fallback_days' in validated:
+            self.anime_release_group_fallback_days = validated['fallback_days']
+        if not was_dirty:
+            self.reset_dirty()
+
     def update_release_policy(self, blacklist=_UNSET, whitelist=_UNSET,
                               fallback_groups=_UNSET, fallback_days=_UNSET):
         """Atomically replace the release policy of this series.
@@ -891,12 +914,10 @@ class Series(TV):
                                              whitelist=validated.get('whitelist', _UNSET),
                                              extra_queries=extra_queries)
 
-        # Only update memory after the transaction committed cleanly. save_to_db()
-        # re-writes the same values from memory, so the two paths stay consistent.
-        if 'fallback_groups' in validated:
-            self.anime_release_group_fallback_groups = list(validated['fallback_groups'])
-        if 'fallback_days' in validated:
-            self.anime_release_group_fallback_days = validated['fallback_days']
+        # save_to_db() is intentionally called before this method by the
+        # combined configuration PATCH. Publish fallback memory only after
+        # the same outer commit that persists the fallback columns.
+        db.DBConnection().after_commit(self._publish_release_policy, validated)
 
         return validated
 
@@ -1012,7 +1033,7 @@ class Series(TV):
         return [ep for location, ep in ep_list if location not in conflicts]
 
     def get_episode(self, season=None, episode=None, filepath=None, no_create=False, absolute_number=None,
-                    air_date=None, should_cache=True):
+                    air_date=None, should_cache=True, db_only=False):
         """Return TVEpisode given the specified filter.
 
         :param season:
@@ -1084,16 +1105,20 @@ class Series(TV):
                     {'id': self.series_id, 'show': self.name, 'lookup': lookup,
                      'episodes': ', '.join(episode_num(season, episode) for season, episode in matches)}
                 )
+                if db_only:
+                    raise MultipleEpisodesInDatabaseException(
+                        'Your DB has multiple rows for the same series selector.'
+                    )
                 return None
             else:
                 log.debug('{id}: No entries found in show: {show}',
                           {'id': self.series_id, 'show': self.name})
                 return None
 
-        if season not in self.episodes:
+        if season not in self.episodes and not db_only:
             self.episodes[season] = {}
 
-        if episode in self.episodes[season] and self.episodes[season][episode] is not None:
+        if not db_only and episode in self.episodes[season] and self.episodes[season][episode] is not None:
             return self.episodes[season][episode]
         elif no_create:
             return None
@@ -1102,8 +1127,18 @@ class Series(TV):
         # loading, but never install a row read before a committed rename.
         while True:
             generation = getattr(self, '_rename_generation', 0)
-            ep = Episode(self, season, episode, filepath) if filepath else Episode(self, season, episode)
-            if ep is None or not should_cache:
+            try:
+                if db_only:
+                    ep = Episode(self, season, episode, filepath, db_only=True) if filepath else Episode(
+                        self, season, episode, db_only=True
+                    )
+                else:
+                    ep = Episode(self, season, episode, filepath) if filepath else Episode(self, season, episode)
+            except EpisodeNotFoundException:
+                if db_only:
+                    return None
+                raise
+            if db_only or ep is None or not should_cache:
                 return ep
             with episode_write_lock(self.indexer, self.series_id):
                 current = self.episodes.setdefault(season, {}).get(episode)
@@ -2512,6 +2547,9 @@ class Series(TV):
                   {'id': self.series_id, 'show': self.name})
 
         control_value_dict = {'indexer': self.indexer, 'indexer_id': self.series_id}
+        fallback_override = self.__dict__.get('_db_fallback_override', {})
+        fallback_groups = fallback_override.get('fallback_groups', self.anime_release_group_fallback_groups)
+        fallback_days = fallback_override.get('fallback_days', self.anime_release_group_fallback_days)
         new_value_dict = {'show_name': self.name,
                           'location': self.location,  # skip location validation
                           'network': self.network,
@@ -2543,8 +2581,8 @@ class Series(TV):
                           'plot': self.plot,
                           'airdate_offset': self.airdate_offset,
                           'show_lists': self._show_lists,
-                          'anime_release_group_fallback_groups': json.dumps(self.anime_release_group_fallback_groups),
-                          'anime_release_group_fallback_days': self.anime_release_group_fallback_days,
+                          'anime_release_group_fallback_groups': json.dumps(fallback_groups),
+                          'anime_release_group_fallback_days': fallback_days,
                           'anime_release_group_last_switch': self.anime_release_group_last_switch}
 
         main_db_con = db.DBConnection()
@@ -2813,15 +2851,25 @@ class Series(TV):
         """Set show config option templates to true / false."""
         self._templates = bool(value)
 
+    def ensure_search_templates(self):
+        """Initialize an unloaded template manager without writing to the DB."""
+        if self._search_templates is None:
+            self._search_templates = SearchTemplates(self)
+            self._search_templates.read_from_db(clean=False)
+        return self._search_templates
+
     @property
     def search_templates(self):
         """Return the search templates for this show."""
-        self._search_templates.read_from_db()
+        if self._search_templates is None:
+            self.ensure_search_templates()
+        else:
+            self._search_templates.read_from_db()
         return self._search_templates
 
     @search_templates.setter
     def search_templates(self, templates):
-        self._search_templates.update(templates)
+        self.ensure_search_templates().update(templates)
 
     def want_episode(self, season, episode, quality,
                      download_current_quality=False, search_type=None):

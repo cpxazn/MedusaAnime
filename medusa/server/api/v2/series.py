@@ -3,9 +3,10 @@
 from __future__ import unicode_literals
 
 import logging
+from collections import defaultdict
 from operator import attrgetter, methodcaller
 
-from medusa import app, ws
+from medusa import app, db, scene_exceptions, ws
 from medusa.common import IGNORED, SKIPPED, WANTED
 from medusa.logger.adapters.style import BraceAdapter
 from medusa.queues.show_queue import (
@@ -13,6 +14,7 @@ from medusa.queues.show_queue import (
     ShowAlreadyExistsException,
     ShowQueue,
 )
+from medusa.search_templates import SearchTemplates
 from medusa.server.api.v2.base import (
     BaseRequestHandler,
     BooleanField,
@@ -175,9 +177,19 @@ class SeriesHandler(BaseRequestHandler):
             'config.release.fallbackGroups': 'fallback_groups',
             'config.release.fallbackDays': 'fallback_days',
         }
+        patch_items = list(iter_nested_items(data))
+        patch_keys = {key for key, _ in patch_items}
+        # Aliases may generate default templates. Apply the explicit template
+        # replacement afterwards so its payload always wins, independent of
+        # the order of keys in the JSON object.
+        ordered_patch_items = [
+            item for item in patch_items if item[0] != 'config.searchTemplates'
+        ] + [
+            item for item in patch_items if item[0] == 'config.searchTemplates'
+        ]
 
         release_policy = {}
-        for key, value in iter_nested_items(data):
+        for key, value in patch_items:
             if key in release_policy_fields:
                 release_policy[release_policy_fields[key]] = value
 
@@ -187,41 +199,43 @@ class SeriesHandler(BaseRequestHandler):
         except ValueError as error:
             return self._bad_request(f'Invalid release policy: {error}')
 
-        patches = {
-            'config.aliases': ListField(series, 'aliases'),
-            'config.defaultEpisodeStatus': StringField(series, 'default_ep_status_name'),
-            'config.dvdOrder': BooleanField(series, 'dvd_order'),
-            'config.seasonFolders': BooleanField(series, 'season_folders'),
-            'config.anime': BooleanField(series, 'anime'),
-            'config.scene': BooleanField(series, 'scene'),
-            'config.sports': BooleanField(series, 'sports'),
-            'config.paused': BooleanField(series, 'paused'),
-            'config.location': StringField(series, 'location'),
-            'config.airByDate': BooleanField(series, 'air_by_date'),
-            'config.subtitlesEnabled': BooleanField(series, 'subtitles'),
-            'config.release.requiredWords': ListField(series, 'release_required_words'),
-            'config.release.ignoredWords': ListField(series, 'release_ignored_words'),
-            'config.release.requiredWordsExclude': BooleanField(series, 'release_required_exclude'),
-            'config.release.ignoredWordsExclude': BooleanField(series, 'release_ignored_exclude'),
-            'language': StringField(series, 'lang'),
-            'config.qualities.allowed': ListField(series, 'qualities_allowed'),
-            'config.qualities.preferred': ListField(series, 'qualities_preferred'),
-            'config.qualities.combined': IntegerField(series, 'quality'),
-            'config.airdateOffset': IntegerField(series, 'airdate_offset'),
-            'config.showLists': ListField(Series, 'show_lists'),
-            'config.templates': BooleanField(series, 'templates'),
-            'config.searchTemplates': ListField(series, 'search_templates'),
-        }
+        # Validate complete alias/template replacements before any field can
+        # mutate memory or write a DELETE. The setters validate again as a
+        # defense for non-API callers.
+        try:
+            for key, value in patch_items:
+                if key == 'config.aliases':
+                    scene_exceptions.validate_scene_exceptions(series, value)
+                elif key == 'config.searchTemplates':
+                    SearchTemplates.validate_templates(value)
+        except ValueError as error:
+            return self._bad_request(f'Invalid series configuration: {error}')
 
-        # Commit blacklist, whitelist and fallback settings in ONE transaction
-        # before mutating non-release attributes on the live series instance.
-        # If release policy resolution or DB commit fails, no non-release edits
-        # leak into app.showList.
-        if release_policy:
-            series.update_release_policy(**release_policy)
-            for key, value in iter_nested_items(data):
-                if key in release_policy_fields:
-                    set_nested_value(accepted, key, value)
+        field_types = {
+            'config.aliases': (ListField, 'aliases'),
+            'config.defaultEpisodeStatus': (StringField, 'default_ep_status_name'),
+            'config.dvdOrder': (BooleanField, 'dvd_order'),
+            'config.seasonFolders': (BooleanField, 'season_folders'),
+            'config.anime': (BooleanField, 'anime'),
+            'config.scene': (BooleanField, 'scene'),
+            'config.sports': (BooleanField, 'sports'),
+            'config.paused': (BooleanField, 'paused'),
+            'config.location': (StringField, 'location'),
+            'config.airByDate': (BooleanField, 'air_by_date'),
+            'config.subtitlesEnabled': (BooleanField, 'subtitles'),
+            'config.release.requiredWords': (ListField, 'release_required_words'),
+            'config.release.ignoredWords': (ListField, 'release_ignored_words'),
+            'config.release.requiredWordsExclude': (BooleanField, 'release_required_exclude'),
+            'config.release.ignoredWordsExclude': (BooleanField, 'release_ignored_exclude'),
+            'language': (StringField, 'lang'),
+            'config.qualities.allowed': (ListField, 'qualities_allowed'),
+            'config.qualities.preferred': (ListField, 'qualities_preferred'),
+            'config.qualities.combined': (IntegerField, 'quality'),
+            'config.airdateOffset': (IntegerField, 'airdate_offset'),
+            'config.showLists': (ListField, 'show_lists'),
+            'config.templates': (BooleanField, 'templates'),
+            'config.searchTemplates': (ListField, 'search_templates'),
+        }
 
         rollback_attrs = (
             'lang', 'paused', 'quality', 'dvd_order', 'season_folders',
@@ -233,19 +247,103 @@ class SeriesHandler(BaseRequestHandler):
         missing = object()
         saved_state = {attr: series.__dict__.get(attr, missing) for attr in rollback_attrs}
         saved_dirty = series.__dict__.get('_TV__dirty', False)
+        saved_aliases = series.__dict__.get('_aliases', missing)
+        saved_search_templates = series.__dict__.get('_search_templates', missing)
+        saved_template_list = missing
+        saved_template_list_copy = None
+        if saved_search_templates is not missing and saved_search_templates is not None:
+            saved_template_list = getattr(saved_search_templates, 'templates', missing)
+            if isinstance(saved_template_list, list):
+                saved_template_list_copy = list(saved_template_list)
+
+        saved_release_groups = series.__dict__.get('_release_groups', missing)
+        saved_policy = None
+        saved_fallback_groups = missing
+        saved_fallback_days = missing
+        if release_policy:
+            if saved_release_groups is not missing and saved_release_groups is not None:
+                saved_policy = {
+                    'blacklist': list(saved_release_groups.blacklist),
+                    'whitelist': list(saved_release_groups.whitelist),
+                }
+            saved_fallback_groups = series.__dict__.get('anime_release_group_fallback_groups', missing)
+            saved_fallback_days = series.__dict__.get('anime_release_group_fallback_days', missing)
+
+        exception_snapshot = None
+        if 'config.aliases' in patch_keys:
+            try:
+                identity = scene_exceptions.series_identity(series)
+            except (TypeError, ValueError):
+                identity = None
+            if identity is not None:
+                with scene_exceptions.exceptions_cache_lock:
+                    exception_snapshot = (
+                        identity,
+                        identity in scene_exceptions.exceptions_cache,
+                        {
+                            season: set(items)
+                            for season, items in scene_exceptions.exceptions_cache.get(identity, {}).items()
+                        },
+                        scene_exceptions.exceptions_cache_revision,
+                    )
 
         try:
-            for key, value in iter_nested_items(data):
-                if key in release_policy_fields:
-                    continue
-                patch_field = patches.get(key)
-                if patch_field and patch_field.patch(series, value):
-                    set_nested_value(accepted, key, value)
-                else:
-                    set_nested_value(ignored, key, value)
+            # PatchField.__init__ can invoke lazy properties.  Construct fields
+            # inside the transaction so their cleanup writes join this operation.
+            with db.DBConnection().transaction():
+                if 'config.searchTemplates' in patch_keys:
+                    series.ensure_search_templates()
 
-            # Save patched attributes in db.
-            series.save_to_db()
+                patches = {}
+                for key in patch_keys:
+                    if key not in field_types:
+                        continue
+                    field_type, attr = field_types[key]
+                    target = Series if key == 'config.showLists' else series
+                    options = {}
+                    if key in ('config.aliases', 'config.searchTemplates'):
+                        # Do not invoke lazy properties (notably the alias
+                        # cache getter) while holding the main DB lock. A
+                        # custom setter error must abort the whole PATCH rather
+                        # than being mistaken for a read-only attribute.
+                        options['check_target'] = False
+                        options['suppress_setter_errors'] = False
+                    patches[key] = field_type(target, attr, **options)
+
+                if release_policy:
+                    validated_release_policy = series.update_release_policy(**release_policy)
+                    for key, value in patch_items:
+                        if key in release_policy_fields:
+                            set_nested_value(accepted, key, value)
+
+                for key, value in ordered_patch_items:
+                    if key in release_policy_fields:
+                        continue
+                    patch_field = patches.get(key)
+                    if patch_field and patch_field.patch(series, value):
+                        set_nested_value(accepted, key, value)
+                    else:
+                        set_nested_value(ignored, key, value)
+
+                # Policy is applied first for compatibility with its callers,
+                # but public fallback memory is still deferred until commit.
+                # Let a subsequent ordinary save write those staged DB values
+                # without exposing them as live policy before the commit.
+                fallback_override = {}
+                if 'fallback_groups' in release_policy:
+                    fallback_override['fallback_groups'] = validated_release_policy['fallback_groups']
+                if 'fallback_days' in release_policy:
+                    fallback_override['fallback_days'] = validated_release_policy['fallback_days']
+                previous_override = series.__dict__.get('_db_fallback_override', missing)
+                if fallback_override:
+                    series.__dict__['_db_fallback_override'] = fallback_override
+                try:
+                    series.save_to_db()
+                finally:
+                    if previous_override is missing:
+                        series.__dict__.pop('_db_fallback_override', None)
+                    else:
+                        series.__dict__['_db_fallback_override'] = previous_override
         except Exception:
             for attr, old_value in saved_state.items():
                 if old_value is missing:
@@ -253,6 +351,51 @@ class SeriesHandler(BaseRequestHandler):
                 else:
                     series.__dict__[attr] = old_value
             series.__dict__['_TV__dirty'] = saved_dirty
+
+            if saved_aliases is missing:
+                series.__dict__.pop('_aliases', None)
+            else:
+                series.__dict__['_aliases'] = saved_aliases
+
+            if saved_search_templates is missing:
+                series.__dict__.pop('_search_templates', None)
+            else:
+                series.__dict__['_search_templates'] = saved_search_templates
+                if saved_template_list is not missing:
+                    if saved_template_list_copy is not None:
+                        saved_template_list[:] = saved_template_list_copy
+                        saved_search_templates.templates = saved_template_list
+                    else:
+                        saved_search_templates.templates = saved_template_list
+
+            if saved_release_groups is missing:
+                series.__dict__.pop('_release_groups', None)
+            else:
+                series.__dict__['_release_groups'] = saved_release_groups
+                if saved_policy is not None:
+                    saved_release_groups.blacklist = saved_policy['blacklist']
+                    saved_release_groups.whitelist = saved_policy['whitelist']
+            if release_policy:
+                if saved_fallback_groups is missing:
+                    series.__dict__.pop('anime_release_group_fallback_groups', None)
+                else:
+                    series.__dict__['anime_release_group_fallback_groups'] = saved_fallback_groups
+                if saved_fallback_days is missing:
+                    series.__dict__.pop('anime_release_group_fallback_days', None)
+                else:
+                    series.__dict__['anime_release_group_fallback_days'] = saved_fallback_days
+
+            if exception_snapshot is not None:
+                identity, present, cached, revision = exception_snapshot
+                with scene_exceptions.exceptions_cache_lock:
+                    if present:
+                        restored = defaultdict(set)
+                        for season, items in cached.items():
+                            restored[season] = set(items)
+                        scene_exceptions.exceptions_cache[identity] = restored
+                    else:
+                        scene_exceptions.exceptions_cache.pop(identity, None)
+                    scene_exceptions.exceptions_cache_revision = revision
             raise
 
         if ignored:

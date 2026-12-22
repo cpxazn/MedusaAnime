@@ -471,15 +471,22 @@ class ForcedSearchQueue(generic_queue.GenericQueue):
             return length
 
     def add_item(self, item):
-        """Add a new ManualSearchQueueItem or FailedQueueItem to the ForcedSearchQueue."""
+        """Add a search item and return its atomic admission outcome.
+
+        The return value is intentionally additive for existing callers, which
+        may ignore it.  Duplicate checks include pending and running items and
+        retain the search-mode identity used by manual episode/season searches.
+        """
         with self.lock:
-            if isinstance(item, (ManualSearchQueueItem, FailedQueueItem, BacklogQueueItem)) \
-                    and not self.is_ep_in_queue(item.segment, item.show, item.action_id,
-                                                getattr(item, 'manual_search_type', None)):
-                # manual, snatch and failed searches
-                generic_queue.GenericQueue.add_item(self, item)
-            else:
+            if not isinstance(item, (ManualSearchQueueItem, FailedQueueItem, BacklogQueueItem)):
+                log.debug('Unsupported item in forced search queue, skipping')
+                return 'rejected'
+            if self.is_ep_in_queue(item.segment, item.show, item.action_id,
+                                   getattr(item, 'manual_search_type', None)):
                 log.debug('Item already in the queue, skipping')
+                return 'already_queued'
+            generic_queue.GenericQueue.add_item(self, item)
+            return 'queued'
 
 
 class SnatchQueue(generic_queue.GenericQueue):
