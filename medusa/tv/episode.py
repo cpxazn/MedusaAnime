@@ -4,6 +4,7 @@
 
 from __future__ import unicode_literals
 
+import inspect
 import logging
 import os.path
 import re
@@ -105,6 +106,31 @@ def episode_write_lock(indexer, series_id):
 
 log = BraceAdapter(logging.getLogger(__name__))
 log.logger.addHandler(logging.NullHandler())
+
+
+def _get_episode_with_optional_db_only(series, db_only, legacy_args=(), **kwargs):
+    """Call Series.get_episode with DB-only support when the implementation has it."""
+    if not db_only:
+        if legacy_args:
+            return series.get_episode(*legacy_args)
+        return series.get_episode(**kwargs)
+    try:
+        parameters = inspect.signature(series.get_episode).parameters
+        supports_db_only = 'db_only' in parameters
+    except (TypeError, ValueError):
+        supports_db_only = True
+    if supports_db_only:
+        return series.get_episode(db_only=True, **kwargs)
+    if isinstance(series, tv_series.Series):
+        # A legacy Series subclass/override may not expose db_only. Bypass that
+        # override with the base implementation so a requested library-only
+        # lookup cannot fall through to NFO or indexer loading.
+        return tv_series.Series.get_episode(series, db_only=True, **kwargs)
+    # Duck-typed callers and test doubles predate db_only; retain their legacy
+    # contract. Real Series objects never take this upstream-capable fallback.
+    if legacy_args:
+        return series.get_episode(*legacy_args)
+    return series.get_episode(**kwargs)
 
 
 class EpisodeNumber(Identifier):
@@ -242,7 +268,7 @@ class Episode(TV):
         'show': 'series',
     }
 
-    def __init__(self, series, season, episode, filepath=''):
+    def __init__(self, series, season, episode, filepath='', db_only=False):
         """Instantiate a Episode with database information."""
         super(Episode, self).__init__(
             int(series.indexer) if series else 0,
@@ -277,9 +303,16 @@ class Episode(TV):
         self.related_episodes = []
         self.wanted_quality = []
         self.watched = False
+        self._db_loaded = False
         if series:
-            self._specify_episode(self.season, self.episode)
-            self.check_for_meta_files()
+            if db_only:
+                self._specify_episode(self.season, self.episode, db_only=True)
+            else:
+                self._specify_episode(self.season, self.episode)
+            if db_only and not self._db_loaded:
+                raise EpisodeNotFoundException
+            if not db_only:
+                self.check_for_meta_files()
 
     PATCH_STATE_FIELDS = ('status', 'quality', 'watched', 'absolute_number', 'airdate')
 
@@ -313,26 +346,33 @@ class Episode(TV):
                     self.episode == other.episode])
 
     @classmethod
-    def find_by_series_and_episode(cls, series, episode_number):
-        """Find Episode based on series and episode number.
+    def find_by_series_and_episode(cls, series, episode_number, db_only=False):
+        """Find an episode, with optional library-only resolution.
 
-        :param series:
-        :type series: medusa.tv.series.Series
-        :param episode_number:
-        :type episode_number: EpisodeNumber
-        :return:
-        :rtype: medusa.tv.Episode
+        ``db_only=True`` prevents missing rows from falling through to NFO or
+        indexer loading.  Legacy callers retain the original default behavior.
         """
-        if isinstance(episode_number, RelativeNumber):
-            episode = series.get_episode(season=episode_number.season, episode=episode_number.episode)
-        elif isinstance(episode_number, AbsoluteNumber):
-            episode = series.get_episode(absolute_number=episode_number.episode)
+        try:
+            if isinstance(episode_number, RelativeNumber):
+                episode = _get_episode_with_optional_db_only(
+                    series, db_only, season=episode_number.season, episode=episode_number.episode
+                )
+            elif isinstance(episode_number, AbsoluteNumber):
+                episode = _get_episode_with_optional_db_only(
+                    series, db_only, absolute_number=episode_number.episode
+                )
 
-        elif isinstance(episode_number, AirByDateNumber):
-            episode = series.get_episode(air_date=episode_number.air_date)
-        else:
-            # if this happens then it's a bug!
-            raise ValueError
+            elif isinstance(episode_number, AirByDateNumber):
+                episode = _get_episode_with_optional_db_only(
+                    series, db_only, air_date=episode_number.air_date
+                )
+            else:
+                # if this happens then it's a bug!
+                raise ValueError
+        except EpisodeNotFoundException:
+            if db_only:
+                return None
+            raise
 
         if episode:
             return episode
@@ -634,10 +674,13 @@ class Episode(TV):
 
         return changed
 
-    def _specify_episode(self, season, episode):
+    def _specify_episode(self, season, episode, db_only=False):
         sql_results = self.load_from_db(season, episode)
+        self._db_loaded = bool(sql_results)
 
         if not sql_results:
+            if db_only:
+                return
             # only load from NFO if we didn't load from DB
             if self.is_location_valid():
                 try:

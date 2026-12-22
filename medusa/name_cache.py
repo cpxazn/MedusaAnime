@@ -384,6 +384,16 @@ def refresh_name_cache_for_series(series_obj, changed_titles=None):
 
     Does not fetch upstream exception lists and does not rebuild unrelated series.
     """
+    main_db_con = db.DBConnection()
+    filename = getattr(main_db_con, 'filename', None)
+    if filename is not None and db._transaction_depth(filename):
+        after_commit = getattr(main_db_con, 'after_commit', None)
+        if callable(after_commit):
+            after_commit(
+                refresh_name_cache_for_series, series_obj, changed_titles=changed_titles
+            )
+        return
+
     with name_cache_lock:
         scene_exceptions.refresh_exceptions_cache(series_obj)
         _cache_name(series_obj, changed_titles=changed_titles)
@@ -394,6 +404,14 @@ def build_name_cache(series_obj=None):
 
     :param series_obj: Specify series to build name cache for, if None, just do all series
     """
+    main_db_con = db.DBConnection()
+    filename = getattr(main_db_con, 'filename', None)
+    if filename is not None and db._transaction_depth(filename):
+        after_commit = getattr(main_db_con, 'after_commit', None)
+        if callable(after_commit):
+            after_commit(build_name_cache, series_obj)
+        return
+
     # External retrieval is kept outside the cache lock.
     retrieve_exceptions()
 

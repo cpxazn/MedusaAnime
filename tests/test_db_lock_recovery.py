@@ -26,7 +26,7 @@ def locked_database(monkeypatch, tmp_path):
     database.filename = filename
     database.row_type = 'dict'
     database.connection = connection
-    monkeypatch.setitem(db.db_locks, filename, threading.Lock())
+    monkeypatch.setitem(db.db_locks, filename, threading.RLock())
     sleep = Mock()
     monkeypatch.setattr(db.time, 'sleep', sleep)
     monkeypatch.setattr(db.logger, 'log', Mock())
@@ -144,6 +144,94 @@ def test_commit_exhaustion_rolls_back_write(locked_database, method):
     assert sleep.call_count == 4
     assert not database.connection.in_transaction
     blocker.rollback()
+    assert database.selectOne('SELECT value FROM records')['value'] == 0
+
+
+def test_outer_transaction_retries_only_the_failed_batch_attempt(locked_database, monkeypatch):
+    """A busy retry must not replay writes from the failed savepoint attempt."""
+    database, _, _ = locked_database
+    original_execute = database._execute
+    failures = [True]
+
+    def flaky_execute(query, args=None, fetchall=False, fetchone=False):
+        if 'payload' in query and failures[0]:
+            failures[0] = False
+            raise sqlite3.OperationalError('database is locked')
+        return original_execute(query, args, fetchall=fetchall, fetchone=fetchone)
+
+    monkeypatch.setattr(database, '_execute', flaky_execute)
+    with database.transaction():
+        database.mass_action([
+            ['UPDATE records SET value = value + 1 WHERE id = 1'],
+            ['UPDATE records SET payload = payload WHERE id = 1'],
+        ])
+
+    assert database.selectOne('SELECT value FROM records')['value'] == 1
+
+
+def test_outer_transaction_retries_commit_without_replaying_writes(locked_database):
+    """A reader can block commit; retrying commit must not increment twice."""
+    database, blocker, sleep = locked_database
+    blocker.execute('BEGIN')
+    blocker.execute('SELECT * FROM records').fetchall()
+    sleep.side_effect = lambda seconds: blocker.rollback()
+
+    with database.transaction():
+        database.action('UPDATE records SET value = value + 1 WHERE id = 1')
+
+    sleep.assert_called_once_with(1)
+    assert database.selectOne('SELECT value FROM records')['value'] == 1
+    assert not database.connection.in_transaction
+
+
+def test_nested_transaction_rolls_back_only_its_savepoint(locked_database):
+    """A caught inner failure cannot leave its rows in the outer commit."""
+    database, _, _ = locked_database
+    with database.transaction():
+        database.action('INSERT INTO records (id, value) VALUES (2, 20)')
+        with pytest.raises(ValueError, match='inner'):
+            with database.transaction():
+                database.action('INSERT INTO records (id, value) VALUES (3, 30)')
+                raise ValueError('inner')
+        database.action('INSERT INTO records (id, value) VALUES (4, 40)')
+
+    rows = database.select('SELECT id FROM records ORDER BY id')
+    assert [row['id'] for row in rows] == [1, 2, 4]
+
+
+def test_post_commit_callback_can_reenter_after_lock_release(locked_database):
+    """Callbacks run with neither the DB lock nor transaction state held."""
+    database, _, _ = locked_database
+    called = []
+
+    def callback():
+        assert not db._transaction_depth(database.filename)
+        lock = db.db_locks[database.filename]
+        assert lock.acquire(blocking=False)
+        lock.release()
+        with database.transaction():
+            database.action('INSERT INTO records (id, value) VALUES (2, 20)')
+        called.append(True)
+
+    with database.transaction():
+        database.after_commit(callback)
+        database.action('UPDATE records SET value = 10 WHERE id = 1')
+
+    assert called == [True]
+    assert database.selectOne('SELECT value FROM records WHERE id = 2')['value'] == 20
+
+
+def test_post_commit_callback_is_discarded_on_rollback(locked_database):
+    """A rolled-back outer transaction must not publish its side effects."""
+    database, _, _ = locked_database
+    called = []
+    with pytest.raises(ValueError, match='rollback'):
+        with database.transaction():
+            database.after_commit(lambda: called.append(True))
+            database.action('UPDATE records SET value = 10 WHERE id = 1')
+            raise ValueError('rollback')
+
+    assert called == []
     assert database.selectOne('SELECT value FROM records')['value'] == 0
 
 

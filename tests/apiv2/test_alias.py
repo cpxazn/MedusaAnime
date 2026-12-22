@@ -344,6 +344,81 @@ def test_update_scene_exceptions_rollback_preserves_cache_and_rows(alias_db):
     ) == [{'title': 'Existing Alias', 'season': -1}]
 
 
+def test_update_scene_exceptions_rejects_malformed_payload_before_delete(alias_db):
+    """A bad later item cannot partially replace a valid alias payload."""
+    show = FakeSeries(123, 'Alpha Show')
+    _insert_alias(alias_db, TVDB, 123, 'Existing Alias', -1, custom=1)
+    scene_exceptions.refresh_exceptions_cache()
+
+    with pytest.raises(ValueError):
+        scene_exceptions.update_scene_exceptions(show, [
+            {'title': 'Replacement Alias', 'season': -1, 'custom': 1},
+            None,
+        ])
+
+    assert _normalized_titles(show, -1) == {'Existing Alias'}
+    assert alias_db.main.select(
+        'SELECT title FROM scene_exceptions WHERE series_id = 123'
+    ) == [{'title': 'Existing Alias'}]
+
+
+def test_update_scene_exceptions_refreshes_cache_after_outer_commit(alias_db):
+    """The old cache remains live until the enclosing transaction commits."""
+    show = FakeSeries(123, 'Alpha Show')
+    _insert_alias(alias_db, TVDB, 123, 'Existing Alias', -1, custom=1)
+    scene_exceptions.refresh_exceptions_cache()
+
+    with db.DBConnection().transaction():
+        scene_exceptions.update_scene_exceptions(show, [
+            {'title': 'Replacement Alias', 'season': -1, 'custom': 1},
+        ])
+        assert _normalized_titles(show, -1) == {'Existing Alias'}
+
+    assert _normalized_titles(show, -1) == {'Replacement Alias'}
+
+
+def test_search_templates_malformed_payload_preserves_rows_and_memory(alias_db):
+    """Validation happens before remove_custom and before memory publication."""
+    show = FakeSeries(123, 'Alpha Show')
+    templates = SearchTemplates(show)
+    templates.main_db_con.action(
+        'INSERT INTO search_templates '
+        '(template, title, indexer, series_id, season, enabled, `default`, season_search) '
+        'VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        ['%SN Old', 'Existing Custom', TVDB, 123, -1, 1, 0, 0],
+    )
+    templates.read_from_db()
+    old_templates = templates.templates
+
+    with pytest.raises(ValueError):
+        templates.update([
+            {'template': '%SN New', 'title': 'New Custom', 'season': -1, 'enabled': 1},
+            {'template': 'missing required fields'},
+        ])
+
+    assert templates.templates is old_templates
+    assert templates.main_db_con.select(
+        'SELECT title FROM search_templates WHERE series_id = ?', [123]
+    ) == [{'title': 'Existing Custom'}]
+
+
+def test_search_templates_publish_after_outer_commit(alias_db):
+    """The live template list changes only when the enclosing DB commit lands."""
+    show = FakeSeries(123, 'Alpha Show')
+    templates = SearchTemplates(show)
+    templates.read_from_db()
+    old_templates = templates.templates
+
+    with db.DBConnection().transaction():
+        templates.update([{
+            'template': '%SN New', 'title': 'New Custom', 'season': -1,
+            'enabled': 1, 'default': 0, 'seasonSearch': 0,
+        }])
+        assert templates.templates is old_templates
+
+    assert [template.title for template in templates.templates] == ['New Custom']
+
+
 def test_concurrent_refresh_cannot_overwrite_newer_alias_state(alias_db, monkeypatch):
     """Serialize refreshes so an in-flight old read cannot swap stale state last."""
     show = FakeSeries(123, 'Alpha Show')

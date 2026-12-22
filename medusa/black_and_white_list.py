@@ -122,6 +122,15 @@ class BlackAndWhiteList(object):
         self.blacklist = self._load_list('blacklist')
         self.whitelist = self._load_list('whitelist')
 
+    def _publish_keywords(self, blacklist, whitelist):
+        """Publish keyword memory only after the surrounding DB commit."""
+        if blacklist is not _UNSET:
+            self.blacklist = list(blacklist)
+            logger.debug('Blacklist set to: {blacklist}', blacklist=self.blacklist)
+        if whitelist is not _UNSET:
+            self.whitelist = list(whitelist)
+            logger.debug('Whitelist set to: {whitelist}', whitelist=self.whitelist)
+
     def replace_keywords(self, blacklist=_UNSET, whitelist=_UNSET, extra_queries=None):
         """Replace black and/or whitelist keywords transactionally.
 
@@ -153,16 +162,10 @@ class BlackAndWhiteList(object):
         if extra_queries:
             querylist.extend(extra_queries)
 
+        main_db_con = db.DBConnection()
         if querylist:
-            main_db_con = db.DBConnection()
             main_db_con.mass_action(querylist)
-
-        if blacklist is not _UNSET:
-            self.blacklist = list(blacklist)
-            logger.debug('Blacklist set to: {blacklist}', blacklist=self.blacklist)
-        if whitelist is not _UNSET:
-            self.whitelist = list(whitelist)
-            logger.debug('Whitelist set to: {whitelist}', whitelist=self.whitelist)
+        main_db_con.after_commit(self._publish_keywords, blacklist, whitelist)
 
     def set_black_keywords(self, values):
         """Set blacklist to new value.

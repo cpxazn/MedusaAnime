@@ -517,9 +517,10 @@ class PatchField(object):
     """Represent a field to be patched."""
 
     def __init__(self, target, attr, attr_type, validator=None, converter=None,
-                 default_value=None, setter=None, post_processor=None):
+                 default_value=None, setter=None, post_processor=None, check_target=True,
+                 suppress_setter_errors=True):
         """Constructor."""
-        if not hasattr(target, attr):
+        if check_target and not hasattr(target, attr):
             raise ValueError('{0!r} has no attribute {1}'.format(target, attr))
 
         self.target = target
@@ -530,6 +531,7 @@ class PatchField(object):
         self.default_value = default_value
         self.setter = setter
         self.post_processor = post_processor
+        self.suppress_setter_errors = suppress_setter_errors
 
     def patch(self, target, value):
         """Patch the field with the specified value."""
@@ -546,6 +548,8 @@ class PatchField(object):
                 else:
                     setattr(target, self.attr, self.converter(value))
             except AttributeError:
+                if not self.suppress_setter_errors:
+                    raise
                 log.warning(
                     'Error trying to change attribute {attr} on target {target!r}'
                     ' are you allowed to change this attribute?',
@@ -592,10 +596,11 @@ class ListField(PatchField):
     """Patch list fields."""
 
     def __init__(self, target, attr, validator=None, converter=None, default_value=None,
-                 setter=None, post_processor=None):
+                 setter=None, post_processor=None, check_target=True, suppress_setter_errors=True):
         """Constructor."""
         super(ListField, self).__init__(target, attr, list, validator=validator, converter=converter,
-                                        default_value=default_value, setter=setter, post_processor=post_processor)
+                                        default_value=default_value, setter=setter, post_processor=post_processor,
+                                        check_target=check_target, suppress_setter_errors=suppress_setter_errors)
 
 
 class BooleanField(PatchField):
